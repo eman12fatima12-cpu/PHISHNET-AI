@@ -177,7 +177,9 @@ export function SettingsView({ token, user, theme, onToggleTheme, onUserUpdated 
               VS Code Execution &amp; Standalone Python Reference Guide
             </h3>
           </div>
-          <span className="text-xs text-slate-500 dark:text-slate-400">Final Year Project · Eman Fatim</span>
+          <span className="text-xs text-slate-500 dark:text-slate-400">
+            Final Year Project · Eman Fatima, Isha Khalid, Irha Shoukat
+          </span>
         </div>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
           <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-900 p-4 space-y-2">

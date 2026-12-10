@@ -135,7 +135,10 @@ export function downloadIndividualScanPdf(params: {
   y += 14;
   doc.setFontSize(8.5);
   doc.setTextColor(100, 116, 139);
-  const discLines = doc.splitTextToSize(`Note: ${params.explanation.disclaimer} | PHISHNET AI by Eman Fatim.`, pageWidth - 80);
+  const discLines = doc.splitTextToSize(
+    `Note: ${params.explanation.disclaimer} | PHISHNET AI by Eman Fatima, Isha Khalid, Irha Shoukat.`,
+    pageWidth - 80
+  );
   doc.text(discLines, 40, Math.min(790, y));
 
   const safeSlug = params.moduleLabel.toLowerCase().replace(/[^a-z0-9]+/g, '-');
@@ -202,7 +205,7 @@ export function downloadAggregateSecurityPdf(params: {
 
   doc.setFontSize(8.5);
   doc.setTextColor(100, 116, 139);
-  doc.text('PHISHNET AI — Developed by Eman Fatim', 40, 810);
+  doc.text('PHISHNET AI — Developed by Eman Fatima, Isha Khalid, Irha Shoukat', 40, 810);
 
   doc.save(`phishnet-security-audit-${params.report.id}.pdf`);
 }

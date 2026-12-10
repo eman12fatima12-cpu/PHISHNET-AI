@@ -472,7 +472,7 @@ export function LandingPage({ theme, onToggleTheme, onOpenAuth }: LandingPagePro
 
       <footer className="border-t border-slate-200 dark:border-slate-800/80 py-8 px-6">
         <div className="mx-auto max-w-7xl flex flex-wrap items-center justify-between gap-4 text-xs text-slate-500 dark:text-slate-400">
-          <span>PHISHNET AI · Information Security Final Year Project · Created by Eman Fatim</span>
+          <span>PHISHNET AI · Information Security Final Year Project · Created by Eman Fatima, Isha Khalid, Irha Shoukat</span>
           <div className="flex items-center gap-6">
             <button
               type="button"

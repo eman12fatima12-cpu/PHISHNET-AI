@@ -141,7 +141,7 @@ export function AuthScreen({
                     required
                     value={fullName}
                     onChange={(e) => setFullName(e.target.value)}
-                    placeholder="Eman Fatim"
+                    placeholder="Eman Fatima"
                     className="w-full rounded-lg border border-slate-300 dark:border-slate-800 bg-white dark:bg-[#070B14] px-3.5 py-2.5 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-600 focus:border-blue-500 focus:outline-none"
                   />
                 </div>
@@ -213,7 +213,7 @@ export function AuthScreen({
         </div>
 
         <p className="text-center text-xs text-slate-500 dark:text-slate-400">
-          PHISHNET AI · Developed by Eman Fatim
+          PHISHNET AI · Developed by Eman Fatima, Isha Khalid, Irha Shoukat
         </p>
       </div>
     </div>

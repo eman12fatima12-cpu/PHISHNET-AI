@@ -156,8 +156,8 @@ export function DashboardShell({
               <LogOut className="h-4 w-4" aria-hidden="true" />
             </button>
           </div>
-          <div className="text-[11px] text-slate-500 dark:text-slate-500">
-            Developed by Eman Fatim
+          <div className="text-[11px] text-slate-500 dark:text-slate-500 leading-relaxed">
+            Developed by Eman Fatima, Isha Khalid, Irha Shoukat
           </div>
         </div>
       </aside>
@@ -204,7 +204,9 @@ export function DashboardShell({
                 <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
                 Sign Out
               </button>
-              <div className="text-center text-[11px] text-slate-500">Developed by Eman Fatim</div>
+              <div className="text-center text-[11px] text-slate-500 leading-relaxed">
+                Developed by Eman Fatima, Isha Khalid, Irha Shoukat
+              </div>
             </div>
           </div>
         </div>
@@ -271,7 +273,7 @@ export function DashboardShell({
 
         <footer className="border-t border-slate-200 dark:border-slate-800/80 px-6 py-4 text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center justify-between gap-3">
           <span>PHISHNET AI · Explainable Phishing &amp; Digital Threat Defense</span>
-          <span>Project Author: Eman Fatim</span>
+          <span>Project Team: Eman Fatima, Isha Khalid, Irha Shoukat</span>
         </footer>
       </div>
     </div>
