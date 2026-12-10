@@ -1,0 +1,6 @@
+{
+  "name": "PHISHNET AI",
+  "description": "Intelligent Phishing, Fraud and Digital Threat Detection System powered by Machine Learning and Explainable AI.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
