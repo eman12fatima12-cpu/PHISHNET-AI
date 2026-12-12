@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react';
-import { Award, BookOpen, CheckCircle2, GraduationCap, HelpCircle } from 'lucide-react';
+import { Award, BookOpen, CheckCircle2, Crosshair, GraduationCap, HelpCircle } from 'lucide-react';
 import type { AwarenessProgressItem } from '../../types/phishnet';
 import { apiRequest } from '../../utils/api';
 
 interface SecurityAwarenessViewProps {
   token: string;
+  onNavigate?: (tab: string) => void;
 }
 
 const LESSONS = [
@@ -125,7 +126,7 @@ const QUIZ_QUESTIONS = [
   },
 ];
 
-export function SecurityAwarenessView({ token }: SecurityAwarenessViewProps) {
+export function SecurityAwarenessView({ token, onNavigate }: SecurityAwarenessViewProps) {
   const [progress, setProgress] = useState<AwarenessProgressItem[]>([]);
   const [revealedSims, setRevealedSims] = useState<Record<string, boolean>>({});
   const [answers, setAnswers] = useState<Record<string, number>>({});
@@ -216,6 +217,31 @@ export function SecurityAwarenessView({ token }: SecurityAwarenessViewProps) {
           </div>
         </div>
       </div>
+
+      {onNavigate && (
+        <div className="glass-elevated rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-cyan-500/15 border border-cyan-500/30 shrink-0">
+              <Crosshair className="h-5 w-5 text-cyan-600 dark:text-cyan-400" aria-hidden="true" />
+            </div>
+            <div>
+              <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-white">
+                Interactive Spear-Phishing Simulation Lab
+              </h3>
+              <p className="text-xs text-slate-600 dark:text-slate-300">
+                Practice spotting header mismatches, hidden URLs, BEC wire traps, and OTP scams in an inbox drill.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('simulation')}
+            className="rounded-lg bg-cyan-600 px-4 py-2 text-xs font-semibold text-white hover:bg-cyan-500 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          >
+            Launch Simulation Drill
+          </button>
+        </div>
+      )}
 
       {/* Lessons Grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-5">

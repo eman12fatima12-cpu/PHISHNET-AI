@@ -2,6 +2,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
+import { inferTargetDepartment, KNOWN_DEPARTMENTS } from '../src/utils/departmentClassifier.ts';
+
+export { inferTargetDepartment, KNOWN_DEPARTMENTS };
+
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -12,47 +16,11 @@ const DB_PATH = path.join(DATA_DIR, 'phishnet.db');
 export const db = new DatabaseSync(DB_PATH);
 
 db.exec('PRAGMA journal_mode = WAL;');
+db.exec('PRAGMA synchronous = NORMAL;');
+db.exec('PRAGMA busy_timeout = 5000;');
+db.exec('PRAGMA cache_size = -16000;');
+db.exec('PRAGMA temp_store = MEMORY;');
 db.exec('PRAGMA foreign_keys = ON;');
-
-export const KNOWN_DEPARTMENTS = [
-  'Finance & Payroll',
-  'IT & Helpdesk',
-  'Executive Office',
-  'Academic Faculty',
-  'Admissions & Student Aid',
-  'Human Resources',
-  'Operations & Logistics',
-  'General Campus',
-] as const;
-
-export function inferTargetDepartment(text: string, explicitDepartment?: string): string {
-  if (explicitDepartment && KNOWN_DEPARTMENTS.includes(explicitDepartment as (typeof KNOWN_DEPARTMENTS)[number])) {
-    return explicitDepartment;
-  }
-  const lower = text.toLowerCase();
-  if (/(wire|invoice|billing|payroll|salary|bank|gift card|payment|tax|refund|treasury|fee|paypal|docusign)/.test(lower)) {
-    return 'Finance & Payroll';
-  }
-  if (/(ceo|director|board|executive|confidential|president|dean|chancellor)/.test(lower)) {
-    return 'Executive Office';
-  }
-  if (/(password|mfa|vpn|login|sso|oauth|helpdesk|portal|verify|credential|token|account|support|admin|microsoftonline|ssl)/.test(lower)) {
-    return 'IT & Helpdesk';
-  }
-  if (/(cs402|prof\.|professor|lecture|syllabus|lab|exam|research|university\.edu|faculty|owasp)/.test(lower)) {
-    return 'Academic Faculty';
-  }
-  if (/(student|scholarship|tuition|grant|admissions|campus|financial aid|enrollment)/.test(lower)) {
-    return 'Admissions & Student Aid';
-  }
-  if (/(hr|benefits|onboarding|resume|employee|leave|policy|staff)/.test(lower)) {
-    return 'Human Resources';
-  }
-  if (/(parcel|usps|delivery|shipping|courier|vendor|warehouse|procurement)/.test(lower)) {
-    return 'Operations & Logistics';
-  }
-  return 'General Campus';
-}
 
 export function initializeDatabase(): void {
   db.exec(`
@@ -191,6 +159,19 @@ export function initializeDatabase(): void {
       quiz_total INTEGER NOT NULL DEFAULT 0,
       updated_at TEXT NOT NULL DEFAULT (datetime('now')),
       UNIQUE(user_id, lesson_id),
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS simulation_attempts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      scenario_id TEXT NOT NULL,
+      selected_verdict TEXT NOT NULL,
+      is_correct INTEGER NOT NULL,
+      clues_spotted INTEGER NOT NULL DEFAULT 0,
+      clues_total INTEGER NOT NULL DEFAULT 0,
+      difficulty TEXT NOT NULL DEFAULT 'Medium',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     );
   `);

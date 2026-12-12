@@ -112,6 +112,14 @@ export const URL_DATASET: LabeledUrlSample[] = [
   { label: 1, url: 'http://whatsapp-backup-code-restore.net/verify/otp' },
   { label: 1, url: 'https://adobesign-contract-review-auth.xyz/document/sign' },
   { label: 1, url: 'http://spotify-payment-declined-fix.top/billing/card' },
+  { label: 1, url: 'https://paypai-resolution-center.click/signin/confirm-identity' },
+  { label: 1, url: 'https://microsft-mfa-reset-helpdesk.shop/oauth/token' },
+  { label: 1, url: 'https://arnazon-prime-refund-claim.cfd/billing/update' },
+  { label: 1, url: 'https://bit.ly/urgent-payroll-verify-login' },
+  { label: 1, url: 'https://tinyurl.com/reset-office365-mfa' },
+  { label: 1, url: 'https://account-verification-portal-helpdesk.ru/paypal/signin' },
+  { label: 1, url: 'https://secure-webmail-sso.online/apple/verify-password' },
+  { label: 1, url: 'https://client-invoice-payment-review.icu/login/auth' },
 
   // Legitimate (0)
   { label: 0, url: 'https://github.com/torvalds/linux' },
@@ -146,6 +154,14 @@ export const URL_DATASET: LabeledUrlSample[] = [
   { label: 0, url: 'https://www.cloudflare.com/learning/security/what-is-phishing/' },
   { label: 0, url: 'https://www.us-cert.cisa.gov/ncas/alerts' },
   { label: 0, url: 'https://www.docker.com/products/docker-desktop/' },
+  { label: 0, url: 'https://gitlab.com/explore/projects' },
+  { label: 0, url: 'https://stripe.com/docs/api' },
+  { label: 0, url: 'https://www.mozilla.org/en-US/security/' },
+  { label: 0, url: 'https://www.microsoft.com/en-us/security' },
+  { label: 0, url: 'https://accounts.google.com/' },
+  { label: 0, url: 'https://www.linkedin.com/learning/' },
+  { label: 0, url: 'https://vercel.com/docs' },
+  { label: 0, url: 'https://nodejs.org/en/docs' },
 ];
 
 export const MESSAGE_DATASET: LabeledTextSample[] = [

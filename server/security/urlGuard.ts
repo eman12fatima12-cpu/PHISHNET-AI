@@ -3,100 +3,9 @@ import net from 'node:net';
 import tls from 'node:tls';
 import type { NextFunction, Request, Response } from 'express';
 import type { TlsCertificateSummary } from '../../src/types/phishnet.ts';
+import { parseAndValidateUrl, type SafeParsedUrl } from '../../src/utils/urlParser.ts';
 
-export interface SafeParsedUrl {
-  valid: boolean;
-  normalizedUrl: string;
-  protocol: string;
-  hostname: string;
-  port: string;
-  pathname: string;
-  search: string;
-  error?: string;
-}
-
-export function parseAndValidateUrl(rawInput: string): SafeParsedUrl {
-  const trimmed = rawInput.trim();
-  if (!trimmed || trimmed.length > 2048) {
-    return {
-      valid: false,
-      normalizedUrl: '',
-      protocol: '',
-      hostname: '',
-      port: '',
-      pathname: '',
-      search: '',
-      error: 'URL must be between 1 and 2048 characters.',
-    };
-  }
-
-  // Reject dangerous schemes immediately
-  const lower = trimmed.toLowerCase();
-  if (lower.startsWith('javascript:') || lower.startsWith('data:') || lower.startsWith('file:') || lower.startsWith('vbscript:')) {
-    return {
-      valid: false,
-      normalizedUrl: '',
-      protocol: '',
-      hostname: '',
-      port: '',
-      pathname: '',
-      search: '',
-      error: 'Unsupported or unsafe URL scheme.',
-    };
-  }
-
-  const candidate = /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
-
-  try {
-    const parsed = new URL(candidate);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return {
-        valid: false,
-        normalizedUrl: '',
-        protocol: parsed.protocol,
-        hostname: '',
-        port: '',
-        pathname: '',
-        search: '',
-        error: 'Only HTTP and HTTPS URLs are permitted for analysis.',
-      };
-    }
-
-    if (!parsed.hostname) {
-      return {
-        valid: false,
-        normalizedUrl: '',
-        protocol: parsed.protocol,
-        hostname: '',
-        port: '',
-        pathname: '',
-        search: '',
-        error: 'Hostname is missing from the provided URL.',
-      };
-    }
-
-    return {
-      valid: true,
-      normalizedUrl: parsed.href,
-      protocol: parsed.protocol.replace(':', ''),
-      hostname: parsed.hostname.toLowerCase(),
-      port: parsed.port,
-      pathname: parsed.pathname || '/',
-      search: parsed.search || '',
-    };
-  } catch {
-    return {
-      valid: false,
-      normalizedUrl: '',
-      protocol: '',
-      hostname: '',
-      port: '',
-      pathname: '',
-      search: '',
-      error: 'Malformed URL syntax. Please enter a valid web address.',
-    };
-  }
-}
+export { parseAndValidateUrl, type SafeParsedUrl };
 
 export function isPrivateOrReservedIp(ip: string): boolean {
   if (net.isIPv4(ip)) {
@@ -320,19 +229,25 @@ export async function inspectTlsMetadataSafely(hostname: string, httpsEnabled: b
 }
 
 const rateBuckets = new Map<string, number[]>();
+const MAX_RATE_BUCKETS = 10_000;
 
 export function createRateLimiter(maxRequests: number, windowMs: number) {
   return (req: Request, res: Response, next: NextFunction): void => {
-    const key = `${req.ip || 'unknown'}:${req.baseUrl}`;
+    const key = `${req.ip || 'unknown'}:${req.path}`;
     const now = Date.now();
-    const history = (rateBuckets.get(key) || []).filter((ts) => now - ts < windowMs);
+    const existing = rateBuckets.get(key);
+    const history = existing ? existing.filter((ts) => now - ts < windowMs) : [];
     if (history.length >= maxRequests) {
       res.status(429).json({
-        error: 'Rate limit exceeded. Please wait briefly before running additional scans.',
+        error: 'Server traffic peak reached; switching request cleanly.',
       });
       return;
     }
     history.push(now);
+    if (rateBuckets.size >= MAX_RATE_BUCKETS && !rateBuckets.has(key)) {
+      const firstKey = rateBuckets.keys().next().value;
+      if (firstKey) rateBuckets.delete(firstKey);
+    }
     rateBuckets.set(key, history);
     next();
   };

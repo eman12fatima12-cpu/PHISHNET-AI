@@ -6,7 +6,7 @@ import {
   type LabeledTextSample,
   type LabeledUrlSample,
 } from './datasets.ts';
-import { inspectTlsMetadataSafely, parseAndValidateUrl } from '../security/urlGuard.ts';
+import { parseAndValidateUrl } from '../../src/utils/urlParser.ts';
 import type {
   ExplainableReport,
   FeatureAttribution,
@@ -14,6 +14,22 @@ import type {
   ThreatClassification,
   TlsCertificateSummary,
 } from '../../src/types/phishnet.ts';
+
+export type TlsInspectorFn = (hostname: string, httpsEnabled: boolean) => Promise<TlsCertificateSummary>;
+
+const defaultPassiveTlsInspector: TlsInspectorFn = async (_hostname, httpsEnabled) => ({
+  checked: false,
+  httpsEnabled,
+  valid: httpsEnabled ? null : false,
+  issuer: null,
+  subject: null,
+  validFrom: null,
+  validTo: null,
+  daysRemaining: null,
+  note: httpsEnabled
+    ? 'HTTPS scheme verified locally; structural & lexical phishing heuristics evaluated without active outbound socket requests.'
+    : 'URL uses unencrypted HTTP rather than HTTPS; no TLS certificate is negotiated.',
+});
 
 // Deterministic PRNG for reproducible stratified train/test splits (zero data leakage)
 function mulberry32(seed: number): () => number {
@@ -474,9 +490,85 @@ function computeEvaluation(
 }
 
 // Domain-specific structural feature extractors
-const SUSPICIOUS_TLDS = ['.xyz', '.top', '.tk', '.ml', '.ga', '.cf', '.gq', '.cc', '.buzz', '.info', '.work'];
-const KNOWN_BRANDS = ['paypal', 'microsoft', 'apple', 'amazon', 'google', 'chase', 'fedex', 'dhl', 'netflix', 'binance', 'coinbase', 'github', 'dropbox', 'docusign', 'facebook', 'instagram', 'wellsfargo', 'irs', 'usps', 'bankofamerica', 'linkedin', 'zoom', 'stripe', 'venmo'];
-const URL_SUSPICIOUS_KEYWORDS = ['login', 'signin', 'verify', 'update', 'secure', 'account', 'billing', 'confirm', 'unlock', 'auth', 'password', 'wallet', 'seed', 'otp', 'pin', 'appeal', 'suspended'];
+const SUSPICIOUS_TLDS = [
+  '.xyz', '.top', '.tk', '.ml', '.ga', '.cf', '.gq', '.cc', '.buzz', '.info', '.work',
+  '.click', '.link', '.cfd', '.sbs', '.icu', '.vip', '.shop', '.online', '.site',
+  '.club', '.rest', '.bid', '.loan', '.win', '.cam', '.monster', '.cyou', '.quest',
+  '.ru', '.su',
+];
+
+const URL_SHORTENERS = new Set([
+  'bit.ly', 'tinyurl.com', 't.co', 'goo.gl', 'ow.ly', 'is.gd', 'buff.ly',
+  'rb.gy', 'cutt.ly', 'shorturl.at', 'rebrand.ly', 't.ly', 'tiny.cc', 'lnkd.in',
+]);
+
+const OFFICIAL_BRAND_DOMAINS: Record<string, string[]> = {
+  paypal: ['paypal.com'],
+  microsoft: ['microsoft.com', 'microsoftonline.com', 'live.com', 'outlook.com', 'office.com', 'azure.com', 'msn.com'],
+  apple: ['apple.com', 'icloud.com'],
+  amazon: ['amazon.com', 'amazonaws.com'],
+  google: ['google.com', 'googleapis.com', 'googleusercontent.com', 'withgoogle.com'],
+  chase: ['chase.com'],
+  fedex: ['fedex.com'],
+  dhl: ['dhl.com'],
+  netflix: ['netflix.com'],
+  binance: ['binance.com'],
+  coinbase: ['coinbase.com'],
+  github: ['github.com', 'github.io', 'githubusercontent.com'],
+  dropbox: ['dropbox.com'],
+  docusign: ['docusign.com', 'docusign.net'],
+  facebook: ['facebook.com', 'fb.com', 'meta.com'],
+  instagram: ['instagram.com'],
+  wellsfargo: ['wellsfargo.com'],
+  irs: ['irs.gov'],
+  usps: ['usps.com'],
+  bankofamerica: ['bankofamerica.com'],
+  linkedin: ['linkedin.com'],
+  zoom: ['zoom.us', 'zoom.com'],
+  stripe: ['stripe.com'],
+  venmo: ['venmo.com'],
+  spotify: ['spotify.com'],
+  adobe: ['adobe.com', 'adobesign.com'],
+  whatsapp: ['whatsapp.com'],
+  citibank: ['citi.com', 'citibank.com'],
+  steam: ['steampowered.com', 'steamcommunity.com'],
+};
+
+const KNOWN_BRANDS = Object.keys(OFFICIAL_BRAND_DOMAINS);
+
+const TYPOSQUAT_EXACT_ALIASES: Record<string, string[]> = {
+  paypal: ['paypai', 'paypa1', 'paypl', 'pypal', 'peypal'],
+  microsoft: ['microsft', 'mircosoft', 'microsfot', 'micr0soft', 'office365'],
+  apple: ['app1e', 'aple', 'appleid'],
+  amazon: ['arnazon', 'amazn', 'amaz0n'],
+  google: ['g00gle', 'goog1e', 'googel', 'gogle'],
+  github: ['glthub', 'githb', 'g1thub'],
+  netflix: ['netflx', 'netf1ix', 'netfiix'],
+  linkedin: ['linkedln', 'l1nkedin', 'linkdin'],
+  facebook: ['facebok', 'facbook', 'faceb00k'],
+  binance: ['binanc3', 'b1nance'],
+  coinbase: ['c0inbase', 'coinbse'],
+  dropbox: ['dr0pbox', 'dropbx'],
+  docusign: ['d0cusign', 'docusgn'],
+  wellsfargo: ['wellsfarg0', 'welsfargo'],
+  bankofamerica: ['bankofamerlca', 'bofa'],
+};
+
+const SAFE_COMMON_TOKENS = new Set([
+  'apply', 'stream', 'phase', 'shapes', 'cloud', 'stripes', 'oracle',
+  'first', 'thirst', 'chairs', 'affairs', 'irs',
+]);
+
+const URL_SUSPICIOUS_KEYWORDS = [
+  'login', 'signin', 'sign-in', 'logon', 'verify', 'verification', 'update',
+  'secure', 'security', 'account', 'billing', 'confirm', 'unlock', 'auth',
+  'authenticate', 'oauth', 'password', 'passwd', 'wallet', 'seed', 'otp', 'pin',
+  'appeal', 'suspended', 'suspend', 'portal', 'support', 'helpdesk', 'sso',
+  'webmail', 'claim', 'reward', 'prize', 'refund', 'invoice', 'payment', 'pay',
+  'token', 'session', 'reset', 'recover', 'recovery', 'mfa', '2fa', 'kyc',
+  'payroll', 'bonus', 'validate', 'validation', 'urgent', 'dispute', 'restore',
+  'expire', 'expired', 'rebate', 'notice', 'alert', 'checkpoint', 'reverify',
+];
 
 const URL_FEATURE_NAMES = [
   'url_length',
@@ -491,6 +583,8 @@ const URL_FEATURE_NAMES = [
   'suspicious_keyword_count',
   'brand_impersonation_pattern',
   'lexical_entropy',
+  'is_url_shortener',
+  'non_standard_port',
 ];
 
 function shannonEntropy(input: string): number {
@@ -502,6 +596,40 @@ function shannonEntropy(input: string): number {
     entropy -= p * Math.log2(p);
   }
   return Number(entropy.toFixed(2));
+}
+
+function levenshteinDistance(a: string, b: string): number {
+  if (a === b) return 0;
+  if (a.length === 0) return b.length;
+  if (b.length === 0) return a.length;
+  const dp: number[] = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    let prev = dp[0];
+    dp[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const temp = dp[j];
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      dp[j] = Math.min(dp[j] + 1, dp[j - 1] + 1, prev + cost);
+      prev = temp;
+    }
+  }
+  return dp[b.length];
+}
+
+function isOfficialDomainForBrand(domain: string, brand: string): boolean {
+  const officialList = OFFICIAL_BRAND_DOMAINS[brand] || [`${brand}.com`];
+  if (officialList.some((allowed) => domain === allowed || domain.endsWith(`.${allowed}`))) {
+    return true;
+  }
+  return (
+    domain === `${brand}.org` ||
+    domain === `${brand}.gov` ||
+    domain === `${brand}.edu`
+  );
+}
+
+function isAnyOfficialDomain(domain: string): boolean {
+  return KNOWN_BRANDS.some((brand) => isOfficialDomainForBrand(domain, brand));
 }
 
 export function extractUrlFeatureVector(rawUrl: string): {
@@ -520,6 +648,10 @@ export function extractUrlFeatureVector(rawUrl: string): {
     suspiciousTld: boolean;
     hasPunycode: boolean;
     brandImpersonation: string | null;
+    isShortener: boolean;
+    nonStandardPort: boolean;
+    isOfficialDomain: boolean;
+    hyphenCount: number;
   };
 } {
   const safe = parseAndValidateUrl(rawUrl);
@@ -534,35 +666,74 @@ export function extractUrlFeatureVector(rawUrl: string): {
   const subdomain = isIp ? '' : parts.length > 2 ? parts.slice(0, -2).join('.') : '';
   const subdomainCount = isIp ? 0 : Math.max(0, parts.length - 2);
 
-  const isHttpOnly = protocol === 'http' ? 1 : 0;
+  const isHttpOnly = safe.hasExplicitScheme && protocol === 'http' ? 1 : 0;
   const hasAt = urlStr.includes('@') ? 1 : 0;
   const hyphenCount = (hostname.match(/-/g) || []).length;
   const digitCount = (hostname.match(/\d/g) || []).length;
   const suspiciousTld = SUSPICIOUS_TLDS.some((tld) => hostname.endsWith(tld));
   const hasPunycode = hostname.includes('xn--');
+  const isShortener = URL_SHORTENERS.has(domain);
+  const nonStandardPort = Boolean(safe.valid && safe.port && safe.port !== '80' && safe.port !== '443');
+  const isOfficialDomain = !isIp && !hasAt && isAnyOfficialDomain(domain);
 
   const lowerFull = urlStr.toLowerCase();
   const keywordsDetected = URL_SUSPICIOUS_KEYWORDS.filter((kw) => lowerFull.includes(kw));
 
   let brandImpersonation: string | null = null;
-  const normalizedBrandCheck = hostname
+  const hostNoTld = isIp ? hostname : parts.length > 1 ? parts.slice(0, -1).join('.') : hostname;
+  const normalizedHostA = hostNoTld
     .replace(/0/g, 'o')
     .replace(/1/g, 'l')
     .replace(/3/g, 'e')
-    .replace(/5/g, 's');
+    .replace(/5/g, 's')
+    .replace(/4/g, 'a')
+    .replace(/rn/g, 'm')
+    .replace(/vv/g, 'w');
+  const normalizedHostB = normalizedHostA.replace(/1/g, 'i').replace(/l/g, 'i');
+  const hostTokens = normalizedHostA
+    .split(/[^a-z0-9]+/)
+    .filter((tok) => tok.length >= 3 && !SAFE_COMMON_TOKENS.has(tok));
 
   for (const brand of KNOWN_BRANDS) {
-    if (normalizedBrandCheck.includes(brand)) {
-      const officialDomain = `${brand}.com`;
-      const isOfficial =
-        domain === officialDomain ||
-        domain === `${brand}.org` ||
-        domain === `${brand}.gov` ||
-        domain === `${brand}.edu` ||
-        (brand === 'microsoft' && domain === 'microsoftonline.com') ||
-        (brand === 'irs' && domain === 'irs.gov');
-      if (!isOfficial) {
+    if (isOfficialDomainForBrand(domain, brand)) continue;
+
+    const aliases = TYPOSQUAT_EXACT_ALIASES[brand] || [];
+    const aliasHit = aliases.some((alias) => hostNoTld.includes(alias));
+    if (aliasHit) {
+      brandImpersonation = brand;
+      break;
+    }
+
+    if (brand === 'irs') {
+      if (hostTokens.includes('irs')) {
         brandImpersonation = brand;
+        break;
+      }
+      continue;
+    }
+
+    if (normalizedHostA.includes(brand) || normalizedHostB.includes(brand.replace(/l/g, 'i'))) {
+      brandImpersonation = brand;
+      break;
+    }
+
+    if (brand.length >= 6) {
+      const fuzzyHit = hostTokens.some(
+        (tok) => tok.length >= 5 && levenshteinDistance(tok, brand) <= 1
+      );
+      if (fuzzyHit) {
+        brandImpersonation = brand;
+        break;
+      }
+    }
+  }
+
+  // Detect brand lures embedded in path/query on unrelated domains alongside auth keywords
+  if (!brandImpersonation && !isOfficialDomain && keywordsDetected.length > 0) {
+    const lowerPath = pathname.toLowerCase();
+    for (const brand of KNOWN_BRANDS) {
+      if (brand.length >= 5 && lowerPath.includes(brand)) {
+        brandImpersonation = `${brand} (path lure)`;
         break;
       }
     }
@@ -588,6 +759,8 @@ export function extractUrlFeatureVector(rawUrl: string): {
     keywordsDetected.length,
     brandImpersonation ? 1 : 0,
     entropy,
+    isShortener ? 1 : 0,
+    nonStandardPort ? 1 : 0,
   ];
 
   return {
@@ -606,6 +779,10 @@ export function extractUrlFeatureVector(rawUrl: string): {
       suspiciousTld,
       hasPunycode,
       brandImpersonation,
+      isShortener,
+      nonStandardPort,
+      isOfficialDomain,
+      hyphenCount,
     },
   };
 }
@@ -679,7 +856,7 @@ function extractEmailStructuralFeatures(text: string): {
   };
 }
 
-class PhishNetMLEngine {
+export class PhishNetMLEngine {
   public emailVectorizer = new TfidfVectorizer();
   public emailLR = new LogisticRegressionClassifier();
   public emailRF = new RandomForestClassifier();
@@ -692,9 +869,17 @@ class PhishNetMLEngine {
   public msgLR = new LogisticRegressionClassifier();
 
   public evaluationMetrics: ModelEvaluationMetrics[] = [];
+  private tlsInspector: TlsInspectorFn = defaultPassiveTlsInspector;
 
-  constructor() {
+  constructor(tlsInspector?: TlsInspectorFn) {
+    if (tlsInspector) {
+      this.tlsInspector = tlsInspector;
+    }
     this.trainAllModels();
+  }
+
+  public setTlsInspector(inspector: TlsInspectorFn): void {
+    this.tlsInspector = inspector;
   }
 
   private trainAllModels(): void {
@@ -1023,21 +1208,77 @@ class PhishNetMLEngine {
   }
 
   public analyzeUrl(rawUrl: string): {
-    meta: ReturnType<typeof extractUrlFeatureVector>['parsedMeta'];
+    meta: ReturnType<typeof extractUrlFeatureVector>['parsedMeta'] & { signaturesMatched: string[] };
     explanation: ExplainableReport;
   } {
+    const safe = parseAndValidateUrl(rawUrl);
+    const targetUrl = safe.valid ? safe.normalizedUrl : rawUrl.trim();
     const { vector, parsedMeta } = extractUrlFeatureVector(rawUrl);
     const rfProb = this.urlRF.predictProba(vector);
-    const tokenizedUrl = rawUrl.replace(/[/:.?=&_-]+/g, ' ');
+    const tokenizedUrl = targetUrl.replace(/[/:.?=&_-]+/g, ' ');
     const lrProb = this.urlLR.predictProba(this.urlVectorizer.transformSingle(tokenizedUrl));
 
     let combinedProb = 0.65 * rfProb + 0.35 * lrProb;
-    if (parsedMeta.brandImpersonation) combinedProb = Math.max(combinedProb, 0.86);
-    if (parsedMeta.hasIpAddress) combinedProb = Math.max(combinedProb, 0.82);
-    if (parsedMeta.hasPunycode) combinedProb = Math.max(combinedProb, 0.84);
-    if (parsedMeta.protocol === 'http' && parsedMeta.keywordsDetected.length > 0) {
-      combinedProb = Math.min(0.97, combinedProb + 0.1);
+    const explicitHttp = vector[1] === 1;
+    const hasAtSymbol = vector[4] === 1;
+
+    if (parsedMeta.brandImpersonation) combinedProb = Math.max(combinedProb, 0.87);
+    if (parsedMeta.hasIpAddress) combinedProb = Math.max(combinedProb, 0.85);
+    if (parsedMeta.hasPunycode) combinedProb = Math.max(combinedProb, 0.86);
+    if (hasAtSymbol) combinedProb = Math.max(combinedProb, 0.88);
+    if (parsedMeta.nonStandardPort) combinedProb = Math.max(combinedProb, 0.72);
+    if (parsedMeta.isShortener) {
+      combinedProb = Math.max(combinedProb, parsedMeta.keywordsDetected.length > 0 ? 0.68 : 0.48);
     }
+    if (parsedMeta.suspiciousTld && parsedMeta.keywordsDetected.length > 0) {
+      combinedProb = Math.max(combinedProb, 0.78);
+    } else if (parsedMeta.suspiciousTld) {
+      combinedProb = Math.max(combinedProb, 0.46);
+    }
+    if (parsedMeta.subdomainCount >= 3 && parsedMeta.keywordsDetected.length > 0) {
+      combinedProb = Math.max(combinedProb, 0.76);
+    }
+    if (parsedMeta.hyphenCount >= 3 && parsedMeta.keywordsDetected.length > 0) {
+      combinedProb = Math.max(combinedProb, 0.74);
+    }
+    if (parsedMeta.keywordsDetected.length >= 3 && !parsedMeta.isOfficialDomain) {
+      combinedProb = Math.max(combinedProb, 0.72);
+    }
+    if (explicitHttp && parsedMeta.keywordsDetected.length > 0) {
+      combinedProb = Math.min(0.98, Math.max(combinedProb + 0.14, 0.66));
+    } else if (explicitHttp) {
+      combinedProb = Math.min(0.97, combinedProb + 0.08);
+    }
+
+    // Reduce false positives on verified official domains (when no IP, @ redirect, or punycode)
+    if (
+      parsedMeta.isOfficialDomain &&
+      !parsedMeta.brandImpersonation &&
+      !parsedMeta.hasIpAddress &&
+      !parsedMeta.hasPunycode &&
+      !hasAtSymbol &&
+      !explicitHttp
+    ) {
+      combinedProb = Math.min(combinedProb, 0.22);
+    }
+
+    const signaturesMatched: string[] = [];
+    if (parsedMeta.brandImpersonation) {
+      signaturesMatched.push(
+        parsedMeta.brandImpersonation.includes('(path lure)') ? 'Path Brand Lure' : 'Typosquatted Brand'
+      );
+    }
+    if (parsedMeta.hasIpAddress) signaturesMatched.push('Raw IPv4 Host');
+    if (parsedMeta.hasPunycode) signaturesMatched.push('Punycode IDN');
+    if (hasAtSymbol) signaturesMatched.push('At-Symbol Redirect');
+    if (parsedMeta.suspiciousTld) signaturesMatched.push('High-Risk TLD');
+    if (parsedMeta.isShortener) signaturesMatched.push('URL Shortener');
+    if (explicitHttp) signaturesMatched.push('Plaintext HTTP');
+    if (parsedMeta.nonStandardPort) signaturesMatched.push('Non-Standard Port');
+    if (parsedMeta.subdomainCount >= 3) signaturesMatched.push('Deep Subdomains');
+    if (parsedMeta.hyphenCount >= 3) signaturesMatched.push('Hyphen Obfuscation');
+    if (parsedMeta.keywordsDetected.length > 0) signaturesMatched.push('Auth/Action Keywords');
+    if (parsedMeta.entropy >= 3.9 && !parsedMeta.isOfficialDomain) signaturesMatched.push('High Entropy Host');
 
     const riskScore = Number((combinedProb * 100).toFixed(1));
     const classification = this.classifyScore(riskScore);
@@ -1054,37 +1295,41 @@ class PhishNetMLEngine {
       {
         feature: 'protocol_security',
         label: 'Transport Protocol (HTTPS)',
-        contribution: parsedMeta.protocol === 'http' ? 2.1 : -1.1,
-        value: parsedMeta.protocol.toUpperCase(),
+        contribution: explicitHttp ? 2.1 : -1.1,
+        value: explicitHttp ? 'HTTP (Unencrypted)' : 'HTTPS',
         category: 'security',
       },
       {
         feature: 'suspicious_keywords',
         label: 'Sensitive Action Keywords',
-        contribution: Number((parsedMeta.keywordsDetected.length * 0.95).toFixed(2)),
-        value: parsedMeta.keywordsDetected.length > 0 ? parsedMeta.keywordsDetected.join(', ') : 'None',
+        contribution: parsedMeta.keywordsDetected.length > 0 ? Number((parsedMeta.keywordsDetected.length * 0.95).toFixed(2)) : -0.4,
+        value: parsedMeta.keywordsDetected.length > 0 ? parsedMeta.keywordsDetected.slice(0, 5).join(', ') : 'None',
         category: 'lexical',
       },
       {
-        feature: 'url_length',
-        label: 'URL String Length',
-        contribution: parsedMeta.urlLength > 60 ? 1.4 : -0.5,
-        value: `${parsedMeta.urlLength} chars`,
-        category: 'structural',
-      },
-      {
         feature: 'suspicious_tld',
-        label: 'Top-Level Domain Risk',
-        contribution: parsedMeta.suspiciousTld ? 1.9 : -0.6,
-        value: parsedMeta.suspiciousTld ? 'High-abuse TLD' : 'Standard TLD',
+        label: 'Top-Level Domain & Shortener Risk',
+        contribution: parsedMeta.suspiciousTld || parsedMeta.isShortener ? 2.1 : -0.6,
+        value: parsedMeta.isShortener
+          ? 'URL Shortener Redirect'
+          : parsedMeta.suspiciousTld
+            ? 'High-abuse TLD'
+            : 'Standard TLD',
         category: 'structural',
       },
       {
         feature: 'ip_literal_check',
-        label: 'IP-Literal Hostname',
-        contribution: parsedMeta.hasIpAddress ? 3.2 : -0.4,
-        value: parsedMeta.hasIpAddress ? 'Raw IP host' : 'Named DNS host',
+        label: 'IP-Literal / Redirect Check',
+        contribution: parsedMeta.hasIpAddress || hasAtSymbol ? 3.2 : -0.4,
+        value: parsedMeta.hasIpAddress ? 'Raw IP host' : hasAtSymbol ? '@ Credential Redirect' : 'Named DNS host',
         category: 'security',
+      },
+      {
+        feature: 'url_length',
+        label: 'URL String Length & Obfuscation',
+        contribution: parsedMeta.urlLength > 60 || parsedMeta.hyphenCount >= 3 ? 1.4 : -0.5,
+        value: `${parsedMeta.urlLength} chars (${parsedMeta.hyphenCount} hyphens)`,
+        category: 'structural',
       },
     ];
 
@@ -1093,9 +1338,9 @@ class PhishNetMLEngine {
     if (parsedMeta.brandImpersonation) indicatorsTriggered.push('typosquatted_brand_domain');
     if (parsedMeta.hasPunycode) indicatorsTriggered.push('punycode_homoglyph');
     if (parsedMeta.suspiciousTld) indicatorsTriggered.push('suspicious_tld_cluster');
-    if (parsedMeta.protocol === 'http') indicatorsTriggered.push('unencrypted_http_login');
+    if (explicitHttp) indicatorsTriggered.push('unencrypted_http_login');
     if (parsedMeta.subdomainCount >= 3) indicatorsTriggered.push('excessive_subdomain_depth');
-    if (rawUrl.includes('@')) indicatorsTriggered.push('at_symbol_url_redirect');
+    if (hasAtSymbol) indicatorsTriggered.push('at_symbol_url_redirect');
 
     const recommendations =
       classification === 'Likely Phishing'
@@ -1107,7 +1352,7 @@ class PhishNetMLEngine {
         : classification === 'Suspicious'
           ? [
               'Proceed cautiously: verify the root domain and confirm HTTPS certificate ownership before submitting data.',
-              'Check whether this link arrived via an unsolicited message.',
+              'Check whether this link arrived via an unsolicited message or masked redirect.',
             ]
           : [
               'URL structure and domain patterns appear consistent with benign web addresses.',
@@ -1115,7 +1360,10 @@ class PhishNetMLEngine {
             ];
 
     return {
-      meta: parsedMeta,
+      meta: {
+        ...parsedMeta,
+        signaturesMatched,
+      },
       explanation: {
         riskScore,
         confidence,
@@ -1123,9 +1371,9 @@ class PhishNetMLEngine {
         modelEnsemble: 'URL Structural Random Forest (65%) & Lexical TF-IDF Logistic Regression (35%)',
         summary:
           classification === 'Likely Phishing'
-            ? `URL scored ${riskScore}/100 due to ${indicatorsTriggered.length} structural/lexical risk indicator(s) such as ${parsedMeta.brandImpersonation ? `brand lookalike (${parsedMeta.brandImpersonation})` : parsedMeta.hasIpAddress ? 'raw IP hosting' : 'suspicious path keywords and TLD'}.`
+            ? `URL scored ${riskScore}/100 due to ${Math.max(1, signaturesMatched.length)} phishing signature(s): ${signaturesMatched.slice(0, 3).join(', ')}.`
             : classification === 'Suspicious'
-              ? `URL exhibits moderate structural anomalies (${riskScore}/100). Verify destination authenticity before interacting.`
+              ? `URL exhibits moderate structural anomalies (${riskScore}/100): ${signaturesMatched.join(', ') || 'elevated lexical profile'}. Verify destination before interacting.`
               : `URL structure, TLD, and lexical profile appear consistent with standard legitimate URLs (${riskScore}/100).`,
         disclaimer:
           'URLs are analyzed statically as structured data without opening pages or executing scripts. Risk scores are probabilistic indicators.',
@@ -1149,7 +1397,7 @@ class PhishNetMLEngine {
     const urlResult = this.analyzeUrl(rawUrl);
     const httpsEnabled = urlResult.meta.protocol === 'https';
 
-    const tlsSummary = await inspectTlsMetadataSafely(
+    const tlsSummary = await this.tlsInspector(
       safe.valid ? safe.hostname : urlResult.meta.domain,
       httpsEnabled
     );

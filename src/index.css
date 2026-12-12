@@ -32,6 +32,8 @@
     font-family: var(--font-sans);
     background-color: var(--surface-canvas);
     scroll-behavior: smooth;
+    overscroll-behavior-y: contain;
+    -webkit-tap-highlight-color: transparent;
   }
 
   h1, h2, h3, h4, .font-display {

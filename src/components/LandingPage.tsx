@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import {
   ArrowRight,
   BrainCircuit,
+  Crosshair,
   FileText,
   Globe,
   GraduationCap,
@@ -9,16 +10,20 @@ import {
   Mail,
   MessageSquareWarning,
   ShieldCheck,
+  Smartphone,
 } from 'lucide-react';
 import type { ExplainableReport, ModelEvaluationMetrics } from '../types/phishnet';
 import { apiRequest } from '../utils/api';
 import { getClassificationVisuals } from './ExplainableResultPanel';
+import { PhishNetLogo } from './PhishNetLogo';
+import { OfflineIndicator, PWAInstallBanner, PWAInstallButton } from './PWAInstallButton';
 import { ThemeToggle, type ThemeMode } from './ThemeToggle';
 
 interface LandingPageProps {
   theme: ThemeMode;
   onToggleTheme: () => void;
   onOpenAuth: (initialMode: 'login' | 'register') => void;
+  onLaunchApp: () => void;
 }
 
 const SAMPLE_EMAIL_PREVIEW =
@@ -26,7 +31,7 @@ const SAMPLE_EMAIL_PREVIEW =
 
 const SAMPLE_URL_PREVIEW = 'https://login.microsoftonline.auth-verify-portal.tk/oauth2/token';
 
-export function LandingPage({ theme, onToggleTheme, onOpenAuth }: LandingPageProps) {
+export function LandingPage({ theme, onToggleTheme, onOpenAuth, onLaunchApp }: LandingPageProps) {
   const [benchmarks, setBenchmarks] = useState<ModelEvaluationMetrics[]>([]);
   const [demoMode, setDemoMode] = useState<'email' | 'url'>('email');
   const [demoInput, setDemoInput] = useState(SAMPLE_EMAIL_PREVIEW);
@@ -76,9 +81,10 @@ export function LandingPage({ theme, onToggleTheme, onOpenAuth }: LandingPagePro
         <div className="mx-auto flex max-w-7xl items-center justify-between gap-8 px-6 py-4">
           <a
             href="#top"
-            className="font-display text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0"
+            className="whitespace-nowrap shrink-0"
+            aria-label="PHISHNET AI Home"
           >
-            PHISHNET AI
+            <PhishNetLogo size="sm" />
           </a>
 
           <nav className="hidden md:flex items-center gap-7 text-sm font-medium text-slate-600 dark:text-slate-300">
@@ -99,18 +105,21 @@ export function LandingPage({ theme, onToggleTheme, onOpenAuth }: LandingPagePro
           <div className="flex items-center shrink-0">
             <button
               type="button"
-              onClick={() => onOpenAuth('register')}
+              onClick={onLaunchApp}
               className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
-              Open Workspace
+              Open App
             </button>
           </div>
         </div>
       </header>
 
       <main id="top">
+        {/* Prominent Persistent PWA Install Banner */}
+        <PWAInstallBanner variant="landing" onLaunchApp={onLaunchApp} />
+
         {/* Hero Section */}
-        <section className="mx-auto max-w-7xl px-6 pt-14 pb-16 lg:pt-20 lg:pb-20">
+        <section className="mx-auto max-w-7xl px-6 pt-10 pb-16 lg:pt-16 lg:pb-20">
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 items-stretch">
             <div className="lg:col-span-6 flex flex-col justify-center space-y-6">
               <div className="text-xs font-medium text-blue-600 dark:text-cyan-400 tracking-wide">
@@ -133,10 +142,10 @@ export function LandingPage({ theme, onToggleTheme, onOpenAuth }: LandingPagePro
               <div className="flex flex-wrap items-center gap-3 pt-2">
                 <button
                   type="button"
-                  onClick={() => onOpenAuth('register')}
+                  onClick={onLaunchApp}
                   className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-5 py-3 text-sm font-semibold text-white hover:bg-blue-500 transition-colors cursor-pointer whitespace-nowrap shrink-0"
                 >
-                  Launch Security Workspace
+                  Open PhishNet App
                   <ArrowRight className="h-4 w-4" aria-hidden="true" />
                 </button>
                 <button
@@ -144,24 +153,25 @@ export function LandingPage({ theme, onToggleTheme, onOpenAuth }: LandingPagePro
                   onClick={() => onOpenAuth('login')}
                   className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-transparent px-5 py-3 text-sm font-medium text-slate-700 dark:text-slate-200 hover:border-slate-400 dark:hover:border-slate-500 hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer whitespace-nowrap shrink-0"
                 >
-                  Sign In
+                  Analyst Account
                 </button>
-                <ThemeToggle theme={theme} onToggle={onToggleTheme} />
+                <PWAInstallButton variant="primary" onLaunchApp={onLaunchApp} />
+                <ThemeToggle theme={theme} onToggle={onToggleTheme} compact />
               </div>
             </div>
 
             <div className="lg:col-span-6 flex">
-              <div className="relative w-full overflow-hidden rounded-xl border border-slate-200 dark:border-slate-800/90 bg-slate-900 min-h-[320px]">
+              <div className="relative w-full overflow-hidden rounded-2xl border border-cyan-500/30 dark:border-cyan-500/35 bg-[#060B18] shadow-xl min-h-[300px] flex items-center justify-center">
                 {!heroImgFailed ? (
                   <img
-                    src="/src/assets/images/hero_threat_shield_1796875920572.jpg"
-                    alt="PHISHNET AI crystalline geometric defense prism"
+                    src={`${import.meta.env.BASE_URL}assets/aistudio/PhishNet_AI_Cyber_Defense_Banner_12c33e4f.png`}
+                    alt="PHISHNET AI — Intelligent Phishing Defense & Threat Detection Application"
                     referrerPolicy="no-referrer"
                     onError={() => setHeroImgFailed(true)}
                     className="h-full w-full object-cover"
                   />
                 ) : (
-                  <div className="flex h-full min-h-[320px] flex-col items-center justify-center bg-gradient-to-br from-[#0D1424] via-[#101C36] to-[#070B14] p-8 text-center">
+                  <div className="flex h-full min-h-[300px] flex-col items-center justify-center bg-gradient-to-br from-[#0D1424] via-[#101C36] to-[#070B14] p-8 text-center">
                     <ShieldCheck className="h-14 w-14 text-blue-400 mb-4" aria-hidden="true" />
                     <div className="font-display text-lg font-semibold text-slate-100">
                       Multi-Vector Threat Inspection Engine
@@ -209,11 +219,11 @@ export function LandingPage({ theme, onToggleTheme, onOpenAuth }: LandingPagePro
         <section id="capabilities" className="mx-auto max-w-7xl px-6 py-16 border-t border-slate-200 dark:border-slate-800/80">
           <div className="max-w-2xl space-y-2 mb-10">
             <h2 className="font-display text-2xl sm:text-3xl font-semibold tracking-tight text-slate-900 dark:text-white">
-              Seven Defensive Modules Built for Safe, Explainable Analysis
+              Eight Defensive &amp; Training Modules Built for Online and Offline Protection
             </h2>
             <p className="text-sm text-slate-600 dark:text-slate-400">
-              Every URL, email, website, and message is analyzed strictly as structured data—never opening malicious
-              pages or executing untrusted scripts.
+              Every URL, email, website, and message is analyzed strictly as structured data—running locally on-device
+              after first visit so 20,000+ users stay protected even without internet connectivity.
             </p>
           </div>
 
@@ -242,7 +252,7 @@ export function LandingPage({ theme, onToggleTheme, onOpenAuth }: LandingPagePro
               <div className="h-40 w-full bg-slate-900">
                 {!engineImgFailed ? (
                   <img
-                    src="/src/assets/images/module_ai_engine_1796875921999.jpg"
+                    src={`${import.meta.env.BASE_URL}src/assets/images/module_ai_engine_1796875921999.jpg`}
                     alt="PHISHNET AI Explainable ML Hardware Core"
                     referrerPolicy="no-referrer"
                     onError={() => setEngineImgFailed(true)}
@@ -297,24 +307,50 @@ export function LandingPage({ theme, onToggleTheme, onOpenAuth }: LandingPagePro
 
             <div className="glass-surface rounded-xl p-6 space-y-2">
               <div className="flex items-center gap-2.5">
-                <GraduationCap className="h-5 w-5 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
-                <span className="text-sm font-semibold text-slate-900 dark:text-white">06. Security Awareness Center</span>
+                <Crosshair className="h-5 w-5 text-cyan-600 dark:text-cyan-400" aria-hidden="true" />
+                <span className="text-sm font-semibold text-slate-900 dark:text-white">06. Spear-Phishing Simulator</span>
               </div>
               <p className="text-sm leading-relaxed text-slate-600 dark:text-slate-300">
-                Interactive phishing lessons, harmless red-flag scenarios, and cybersecurity quizzes that persist mastery
-                scores in SQLite.
+                Interactive inbox drills where users inspect raw SPF/DKIM headers, hover links, and spot red-flag clues
+                with instant forensic debriefs and AI comparison.
               </p>
             </div>
 
-            <div className="md:col-span-2 glass-surface rounded-xl p-6 space-y-2">
+            <div className="glass-surface rounded-xl p-6 space-y-2">
               <div className="flex items-center gap-2.5">
-                <FileText className="h-5 w-5 text-blue-600 dark:text-blue-400" aria-hidden="true" />
-                <span className="text-sm font-semibold text-slate-900 dark:text-white">07. Audit History &amp; PDF Security Reports</span>
+                <GraduationCap className="h-5 w-5 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                <span className="text-sm font-semibold text-slate-900 dark:text-white">07. Security Awareness Center</span>
               </div>
               <p className="text-sm leading-relaxed text-slate-600 dark:text-slate-300">
-                Filter historical detections by date, severity, or module, run logarithmic Binary Search risk queries,
-                and export downloadable PDF audit reports for academic or institutional review.
+                Interactive phishing literacy lessons, defense checklists, and mastery quizzes persisted across sessions.
               </p>
+            </div>
+
+            <div className="glass-surface rounded-xl p-6 space-y-2">
+              <div className="flex items-center gap-2.5">
+                <Smartphone className="h-5 w-5 text-indigo-600 dark:text-indigo-400" aria-hidden="true" />
+                <span className="text-sm font-semibold text-slate-900 dark:text-white">08. Installable Offline Mobile App</span>
+              </div>
+              <p className="text-sm leading-relaxed text-slate-600 dark:text-slate-300">
+                Installable Progressive Web App for Android, iOS, and Desktop—caches assets and runs TF-IDF + Random
+                Forest locally offline for 20,000+ concurrent users.
+              </p>
+            </div>
+
+            <div className="md:col-span-3 glass-surface rounded-xl p-6 flex flex-wrap items-center justify-between gap-4">
+              <div className="space-y-1.5 max-w-2xl">
+                <div className="flex items-center gap-2.5">
+                  <FileText className="h-5 w-5 text-blue-600 dark:text-blue-400" aria-hidden="true" />
+                  <span className="text-sm font-semibold text-slate-900 dark:text-white">
+                    Audit History, Recharts Analytics &amp; PDF Security Reports
+                  </span>
+                </div>
+                <p className="text-sm leading-relaxed text-slate-600 dark:text-slate-300">
+                  Track historical threat trends and top targeted departments with interactive Recharts visualizations,
+                  run Binary Search risk queries, and export downloadable PDF security audit reports.
+                </p>
+              </div>
+              <PWAInstallButton variant="secondary" onLaunchApp={onLaunchApp} />
             </div>
           </div>
         </section>
@@ -433,9 +469,9 @@ export function LandingPage({ theme, onToggleTheme, onOpenAuth }: LandingPagePro
                     Real-Time Explainable Output Preview
                   </div>
                   <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed max-w-lg">
-                    Click &ldquo;Analyze Sample&rdquo; to execute the server-side TF-IDF + Logistic Regression or URL
-                    Random Forest classifier and inspect how individual keywords, IP literals, and domain structures
-                    contribute to the final prediction.
+                    Click &ldquo;Analyze Sample&rdquo; to execute the trained TF-IDF + Logistic Regression or URL Random
+                    Forest classifier and inspect how keywords, IP literals, and domain structures drive the prediction—running
+                    seamlessly online or 100% offline in-browser.
                   </p>
                 </div>
               )}
@@ -491,6 +527,7 @@ export function LandingPage({ theme, onToggleTheme, onOpenAuth }: LandingPagePro
           </div>
         </div>
       </footer>
+      <OfflineIndicator />
     </div>
   );
 }

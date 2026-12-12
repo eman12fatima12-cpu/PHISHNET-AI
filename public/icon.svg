@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="35%" r="70%">
+      <stop offset="0%" stop-color="#132347" />
+      <stop offset="60%" stop-color="#091122" />
+      <stop offset="100%" stop-color="#050811" />
+    </radialGradient>
+    <linearGradient id="shield" x1="120" y1="64" x2="392" y2="448" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="50%" stop-color="#2563EB" />
+      <stop offset="100%" stop-color="#7C3AED" />
+    </linearGradient>
+    <linearGradient id="env" x1="176" y1="224" x2="336" y2="340" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F8FAFC" />
+      <stop offset="100%" stop-color="#BAE6FD" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)" />
+  <circle cx="256" cy="256" r="190" stroke="#1E3A8A" stroke-opacity="0.35" stroke-width="2" stroke-dasharray="6 8" />
+  <path d="M256 68L400 124V242C400 342 337 416 256 446C175 416 112 342 112 242V124L256 68Z" fill="#0B152B" stroke="url(#shield)" stroke-width="18" stroke-linejoin="round" />
+  <path d="M256 102L368 145V240C368 320 319 380 256 406C193 380 144 320 144 240V145L256 102Z" fill="#0F1E3D" stroke="#38BDF8" stroke-opacity="0.35" stroke-width="3" />
+  <!-- Envelope -->
+  <rect x="174" y="218" width="164" height="108" rx="14" fill="url(#env)" />
+  <path d="M180 226L256 279L332 226" stroke="#0F172A" stroke-width="10" stroke-linecap="round" stroke-linejoin="round" />
+  <!-- Phishing Hook Overlay -->
+  <path d="M292 126V214C292 238 274 256 252 256C232 256 218 242 218 224C218 214 224 206 232 202" stroke="#22D3EE" stroke-width="14" stroke-linecap="round" />
+  <circle cx="292" cy="122" r="10" fill="#38BDF8" />
+  <path d="M214 206L235 196L226 218" fill="#22D3EE" />
+</svg>

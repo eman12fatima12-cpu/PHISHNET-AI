@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import express from 'express';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { createServer as createViteServer } from 'vite';
 import { db, inferTargetDepartment, initializeDatabase, recordThreatIndicatorHit } from './server/db.ts';
@@ -22,20 +23,26 @@ import {
   verifyPassword,
   type AuthenticatedRequest,
 } from './server/security/auth.ts';
-import { createRateLimiter, parseAndValidateUrl } from './server/security/urlGuard.ts';
+import { createRateLimiter, inspectTlsMetadataSafely, parseAndValidateUrl } from './server/security/urlGuard.ts';
 import type {
+  BulkUrlAnalyzeResponse,
+  BulkUrlScanRow,
   DashboardOverview,
   EmailAnalysisResult,
   ExplainableReport,
   FeatureAttribution,
   HistoryRecord,
   ScannerModuleType,
+  SimulationAttemptRecord,
+  SimulationStatsResponse,
   ThreatAnalyticsResponse,
   ThreatClassification,
   ThreatIndicatorEntry,
 } from './src/types/phishnet.ts';
+import { parseEmailTextFields } from './src/utils/emailHeaderParser.ts';
 
 initializeDatabase();
+mlEngine.setTlsInspector(inspectTlsMetadataSafely);
 
 const app = express();
 app.set('trust proxy', 1);
@@ -86,58 +93,6 @@ function updateDsaForIndicators(indicators: string[]): void {
   }
 }
 
-function parseEmailTextFields(rawText: string, explicitSubject?: string, explicitSender?: string, explicitReplyTo?: string): {
-  subject: string;
-  sender: string;
-  replyTo: string;
-  body: string;
-} {
-  let subject = (explicitSubject || '').trim();
-  let sender = (explicitSender || '').trim();
-  let replyTo = (explicitReplyTo || '').trim();
-  let body = rawText.trim();
-
-  const lines = body.split(/\r?\n/);
-  const remaining: string[] = [];
-  let inHeaderBlock = true;
-
-  for (const line of lines) {
-    if (inHeaderBlock) {
-      const subjMatch = line.match(/^Subject:\s*(.+)$/i);
-      const fromMatch = line.match(/^From:\s*(.+)$/i);
-      const replyMatch = line.match(/^Reply-To:\s*(.+)$/i);
-      if (subjMatch && !subject) {
-        subject = subjMatch[1].trim();
-        continue;
-      }
-      if (fromMatch && !sender) {
-        sender = fromMatch[1].trim();
-        continue;
-      }
-      if (replyMatch && !replyTo) {
-        replyTo = replyMatch[1].trim();
-        continue;
-      }
-      if (line.trim() === '') {
-        inHeaderBlock = false;
-        continue;
-      }
-      if (/^(To|Date|Return-Path|MIME-Version|Content-Type):/i.test(line)) {
-        continue;
-      }
-    }
-    inHeaderBlock = false;
-    remaining.push(line);
-  }
-
-  return {
-    subject: subject || 'Untitled Email Analysis',
-    sender: sender || 'unknown-sender@unspecified',
-    replyTo,
-    body: remaining.join('\n').trim() || body,
-  };
-}
-
 function mapHistoryRows(userId: number, limit = 100): HistoryRecord[] {
   const rows = db
     .prepare(`
@@ -183,9 +138,9 @@ function safeJsonParse<T>(raw: string, fallback: T): T {
   }
 }
 
-const authLimiter = createRateLimiter(25, 60_000);
-const scanLimiter = createRateLimiter(45, 60_000);
-const batchScanLimiter = createRateLimiter(60, 60_000);
+const authLimiter = createRateLimiter(200, 60_000);
+const scanLimiter = createRateLimiter(400, 60_000);
+const batchScanLimiter = createRateLimiter(200, 60_000);
 
 // PUBLIC STATUS & DEMO PREVIEW
 app.get('/api/health', (_req, res) => {
@@ -920,6 +875,186 @@ app.post('/api/analyze/url', requireAuth, scanLimiter, (req: AuthenticatedReques
   });
 });
 
+// MODULE 2B: BULK URL & DOMAIN SIMULTANEOUS SCANNER
+app.post('/api/analyze/url/batch', requireAuth, batchScanLimiter, (req: AuthenticatedRequest, res) => {
+  const start = performance.now();
+  const { urls } = req.body as { urls?: unknown };
+
+  if (!Array.isArray(urls) || urls.length === 0) {
+    res.status(400).json({ error: 'Provide between 1 and 50 URLs or domains to scan.' });
+    return;
+  }
+
+  const normalizedInputs = urls
+    .filter((u): u is string => typeof u === 'string')
+    .map((u) => u.trim())
+    .filter(Boolean)
+    .slice(0, 50);
+
+  if (normalizedInputs.length === 0) {
+    res.status(400).json({ error: 'Provide at least one non-empty URL or domain.' });
+    return;
+  }
+
+  const rows: BulkUrlScanRow[] = [];
+  let validCount = 0;
+  let invalidCount = 0;
+  let phishingCount = 0;
+  let suspiciousCount = 0;
+  let safeCount = 0;
+  let riskSum = 0;
+
+  const insertUrlStmt = db.prepare(`
+    INSERT INTO url_analyses (
+      user_id, url, protocol, domain, subdomain, path, has_ip, url_length,
+      subdomain_count, suspicious_chars_count, entropy, keywords_json,
+      classification, confidence, risk_score, explanation_json
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  const insertHistoryStmt = db.prepare(`
+    INSERT INTO analysis_history (
+      user_id, module_type, reference_id, target_summary, department, classification,
+      risk_score, confidence, top_features_json
+    ) VALUES (?, 'url', ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    normalizedInputs.forEach((rawInput, index) => {
+      const createdAt = new Date().toISOString();
+      const parsed = parseAndValidateUrl(rawInput);
+
+      if (!parsed.valid) {
+        invalidCount++;
+        rows.push({
+          index,
+          input: rawInput,
+          normalizedUrl: rawInput,
+          valid: false,
+          error: parsed.error || 'Malformed URL or domain.',
+          domain: '—',
+          subdomain: '',
+          protocol: '—',
+          hasIpAddress: false,
+          urlLength: rawInput.length,
+          subdomainCount: 0,
+          suspiciousCharsCount: 0,
+          entropy: 0,
+          suspiciousTld: false,
+          hasPunycode: false,
+          brandImpersonation: null,
+          keywordsDetected: [],
+          signaturesMatched: ['Malformed Syntax'],
+          riskScore: 0,
+          confidence: 0,
+          classification: 'Likely Safe',
+          createdAt,
+        });
+        return;
+      }
+
+      const ml = mlEngine.analyzeUrl(parsed.normalizedUrl);
+      updateDsaForIndicators(ml.explanation.indicatorsTriggered);
+
+      const info = insertUrlStmt.run(
+        req.user!.id,
+        parsed.normalizedUrl,
+        ml.meta.protocol,
+        ml.meta.domain,
+        ml.meta.subdomain,
+        ml.meta.path,
+        ml.meta.hasIpAddress ? 1 : 0,
+        ml.meta.urlLength,
+        ml.meta.subdomainCount,
+        ml.meta.suspiciousCharsCount,
+        ml.meta.entropy,
+        JSON.stringify(ml.meta.keywordsDetected),
+        ml.explanation.classification,
+        ml.explanation.confidence,
+        ml.explanation.riskScore,
+        JSON.stringify(ml.explanation)
+      );
+
+      const refId = Number(info.lastInsertRowid);
+      const urlDepartment = inferTargetDepartment(parsed.normalizedUrl);
+      insertHistoryStmt.run(
+        req.user!.id,
+        refId,
+        parsed.normalizedUrl.slice(0, 140),
+        urlDepartment,
+        ml.explanation.classification,
+        ml.explanation.riskScore,
+        ml.explanation.confidence,
+        JSON.stringify(ml.explanation.topFeatures)
+      );
+
+      validCount++;
+      riskSum += ml.explanation.riskScore;
+      if (ml.explanation.classification === 'Likely Phishing') phishingCount++;
+      else if (ml.explanation.classification === 'Suspicious') suspiciousCount++;
+      else safeCount++;
+
+      rows.push({
+        index,
+        input: rawInput,
+        normalizedUrl: parsed.normalizedUrl,
+        valid: true,
+        domain: ml.meta.domain,
+        subdomain: ml.meta.subdomain,
+        protocol: ml.meta.protocol,
+        hasIpAddress: ml.meta.hasIpAddress,
+        urlLength: ml.meta.urlLength,
+        subdomainCount: ml.meta.subdomainCount,
+        suspiciousCharsCount: ml.meta.suspiciousCharsCount,
+        entropy: ml.meta.entropy,
+        suspiciousTld: ml.meta.suspiciousTld,
+        hasPunycode: ml.meta.hasPunycode,
+        brandImpersonation: ml.meta.brandImpersonation,
+        keywordsDetected: ml.meta.keywordsDetected,
+        signaturesMatched: ml.meta.signaturesMatched,
+        riskScore: ml.explanation.riskScore,
+        confidence: ml.explanation.confidence,
+        classification: ml.explanation.classification,
+        explanation: ml.explanation,
+        resultId: refId,
+        createdAt,
+      });
+    });
+
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Bulk URL scan failed.',
+    });
+    return;
+  }
+
+  requestQueue.enqueue({
+    jobId: `UB-${Date.now().toString().slice(-5)}`,
+    moduleType: 'url',
+    status: 'completed',
+    durationMs: Number((performance.now() - start).toFixed(2)),
+    timestamp: new Date().toISOString(),
+  });
+
+  const payload: BulkUrlAnalyzeResponse = {
+    results: rows,
+    summary: {
+      total: rows.length,
+      validCount,
+      invalidCount,
+      phishingCount,
+      suspiciousCount,
+      safeCount,
+      avgRiskScore: validCount > 0 ? Number((riskSum / validCount).toFixed(1)) : 0,
+    },
+  };
+
+  res.json(payload);
+});
+
 // MODULE 3: FAKE WEBSITE DETECTION
 app.post('/api/analyze/website', requireAuth, scanLimiter, async (req: AuthenticatedRequest, res) => {
   const start = performance.now();
@@ -1470,28 +1605,133 @@ app.post('/api/awareness/progress', requireAuth, (req: AuthenticatedRequest, res
   res.json({ saved: true });
 });
 
+// PHISHING SIMULATION & SPEAR-PHISHING TRAINING
+app.get('/api/simulations/stats', requireAuth, (req: AuthenticatedRequest, res) => {
+  const rows = db
+    .prepare(`
+      SELECT id, scenario_id, selected_verdict, is_correct, clues_spotted, clues_total, difficulty, created_at
+      FROM simulation_attempts
+      WHERE user_id = ?
+      ORDER BY id DESC
+      LIMIT 100
+    `)
+    .all(req.user!.id) as Array<{
+    id: number;
+    scenario_id: string;
+    selected_verdict: 'phishing' | 'legitimate';
+    is_correct: number;
+    clues_spotted: number;
+    clues_total: number;
+    difficulty: 'Beginner' | 'Intermediate' | 'Advanced';
+    created_at: string;
+  }>;
+
+  const attempts: SimulationAttemptRecord[] = rows.map((r) => ({
+    id: r.id,
+    scenarioId: r.scenario_id,
+    selectedVerdict: r.selected_verdict,
+    isCorrect: Boolean(r.is_correct),
+    cluesSpotted: Number(r.clues_spotted),
+    cluesTotal: Number(r.clues_total),
+    difficulty: r.difficulty,
+    createdAt: r.created_at,
+  }));
+
+  const totalAttempts = attempts.length;
+  const correctCount = attempts.filter((a) => a.isCorrect).length;
+  const scenariosCompleted = new Set(attempts.map((a) => a.scenarioId)).size;
+  const totalCluesSpotted = attempts.reduce((sum, a) => sum + a.cluesSpotted, 0);
+
+  const payload: SimulationStatsResponse = {
+    attempts,
+    summary: {
+      totalAttempts,
+      correctCount,
+      accuracyRate: totalAttempts > 0 ? Number(((correctCount / totalAttempts) * 100).toFixed(1)) : 0,
+      scenariosCompleted,
+      totalCluesSpotted,
+    },
+  };
+
+  res.json(payload);
+});
+
+app.post('/api/simulations/attempt', requireAuth, (req: AuthenticatedRequest, res) => {
+  const { scenarioId, selectedVerdict, isCorrect, cluesSpotted, cluesTotal, difficulty } = req.body as {
+    scenarioId?: string;
+    selectedVerdict?: string;
+    isCorrect?: boolean;
+    cluesSpotted?: number;
+    cluesTotal?: number;
+    difficulty?: string;
+  };
+
+  if (!scenarioId || typeof scenarioId !== 'string') {
+    res.status(400).json({ error: 'Scenario ID is required.' });
+    return;
+  }
+  const safeVerdict = selectedVerdict === 'legitimate' ? 'legitimate' : 'phishing';
+  const safeDifficulty = ['Beginner', 'Intermediate', 'Advanced'].includes(difficulty || '')
+    ? (difficulty as 'Beginner' | 'Intermediate' | 'Advanced')
+    : 'Intermediate';
+
+  const info = db
+    .prepare(`
+      INSERT INTO simulation_attempts (
+        user_id, scenario_id, selected_verdict, is_correct, clues_spotted, clues_total, difficulty
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+    `)
+    .run(
+      req.user!.id,
+      scenarioId.slice(0, 64),
+      safeVerdict,
+      isCorrect ? 1 : 0,
+      Math.max(0, Number(cluesSpotted || 0)),
+      Math.max(0, Number(cluesTotal || 0)),
+      safeDifficulty
+    );
+
+  res.status(201).json({ id: Number(info.lastInsertRowid), saved: true });
+});
+
 // VITE MIDDLEWARE OR PRODUCTION STATIC SERVING
 async function startServer() {
   const isProd = process.env.NODE_ENV === 'production';
+  const httpServer = http.createServer(app);
 
   if (!isProd) {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        ws: { server: httpServer },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(process.cwd(), 'dist');
     if (fs.existsSync(distPath)) {
-      app.use(express.static(distPath));
+      app.use(
+        express.static(distPath, {
+          maxAge: '7d',
+          setHeaders(res, filePath) {
+            if (filePath.endsWith('.html') || filePath.endsWith('sw.js') || filePath.endsWith('manifest.webmanifest')) {
+              res.setHeader('Cache-Control', 'no-cache');
+            } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+              res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+            }
+          },
+        })
+      );
       app.get('*', (_req, res) => {
+        res.setHeader('Cache-Control', 'no-cache');
         res.sendFile(path.join(distPath, 'index.html'));
       });
     }
   }
 
   const PORT = 3000;
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`PHISHNET AI server running on http://0.0.0.0:${PORT}`);
   });
 }

@@ -4,6 +4,7 @@ import { DashboardShell } from './components/DashboardShell';
 import { LandingPage } from './components/LandingPage';
 import type { ThemeMode } from './components/ThemeToggle';
 import type { UserProfile } from './types/phishnet';
+import { apiRequest } from './utils/api';
 
 const THEME_STORAGE_KEY = 'phishnet-theme';
 
@@ -17,6 +18,14 @@ function getInitialTheme(): ThemeMode {
   return 'dark';
 }
 
+function isStandaloneAppMode(): boolean {
+  if (typeof window === 'undefined') return false;
+  return (
+    window.matchMedia('(display-mode: standalone)').matches ||
+    (window.navigator as Navigator & { standalone?: boolean }).standalone === true
+  );
+}
+
 export default function App() {
   const [view, setView] = useState<'landing' | 'auth' | 'dashboard'>('landing');
   const [authMode, setAuthMode] = useState<'login' | 'register'>('register');
@@ -24,6 +33,7 @@ export default function App() {
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [user, setUser] = useState<UserProfile | null>(null);
   const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
+  const [launchingApp, setLaunchingApp] = useState(false);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
@@ -33,6 +43,13 @@ export default function App() {
       // ignore storage errors
     }
   }, [theme]);
+
+  // When launched from an installed home-screen / desktop PWA icon, open directly into the App Workspace
+  useEffect(() => {
+    if (isStandaloneAppMode() && !authToken) {
+      handleLaunchQuickApp();
+    }
+  }, []);
 
   function toggleTheme() {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
@@ -47,6 +64,24 @@ export default function App() {
     setAuthToken(token);
     setUser(profile);
     setView('dashboard');
+  }
+
+  async function handleLaunchQuickApp() {
+    if (launchingApp) return;
+    setLaunchingApp(true);
+    try {
+      const res = await apiRequest<{ token: string; user: UserProfile }>('/api/auth/offline-quick', {
+        method: 'POST',
+      });
+      setAuthToken(res.token);
+      setUser(res.user);
+      setView('dashboard');
+    } catch {
+      setAuthMode('login');
+      setView('auth');
+    } finally {
+      setLaunchingApp(false);
+    }
   }
 
   function handleSignOut() {
@@ -80,5 +115,12 @@ export default function App() {
     );
   }
 
-  return <LandingPage theme={theme} onToggleTheme={toggleTheme} onOpenAuth={handleOpenAuth} />;
+  return (
+    <LandingPage
+      theme={theme}
+      onToggleTheme={toggleTheme}
+      onOpenAuth={handleOpenAuth}
+      onLaunchApp={handleLaunchQuickApp}
+    />
+  );
 }

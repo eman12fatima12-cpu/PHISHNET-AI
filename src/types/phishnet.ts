@@ -120,6 +120,46 @@ export interface UrlAnalysisResult {
   createdAt: string;
 }
 
+export interface BulkUrlScanRow {
+  index: number;
+  input: string;
+  normalizedUrl: string;
+  valid: boolean;
+  error?: string;
+  domain: string;
+  subdomain: string;
+  protocol: string;
+  hasIpAddress: boolean;
+  urlLength: number;
+  subdomainCount: number;
+  suspiciousCharsCount: number;
+  entropy: number;
+  suspiciousTld: boolean;
+  hasPunycode: boolean;
+  brandImpersonation: string | null;
+  keywordsDetected: string[];
+  signaturesMatched: string[];
+  riskScore: number;
+  confidence: number;
+  classification: ThreatClassification;
+  explanation?: ExplainableReport;
+  resultId?: number;
+  createdAt: string;
+}
+
+export interface BulkUrlAnalyzeResponse {
+  results: BulkUrlScanRow[];
+  summary: {
+    total: number;
+    validCount: number;
+    invalidCount: number;
+    phishingCount: number;
+    suspiciousCount: number;
+    safeCount: number;
+    avgRiskScore: number;
+  };
+}
+
 export interface TlsCertificateSummary {
   checked: boolean;
   httpsEnabled: boolean;
@@ -357,4 +397,27 @@ export interface ThreatAnalyticsResponse {
     avgRiskScore: number;
   }>;
 }
+
+export interface SimulationAttemptRecord {
+  id: number;
+  scenarioId: string;
+  selectedVerdict: 'phishing' | 'legitimate';
+  isCorrect: boolean;
+  cluesSpotted: number;
+  cluesTotal: number;
+  difficulty: 'Beginner' | 'Intermediate' | 'Advanced';
+  createdAt: string;
+}
+
+export interface SimulationStatsResponse {
+  attempts: SimulationAttemptRecord[];
+  summary: {
+    totalAttempts: number;
+    correctCount: number;
+    accuracyRate: number;
+    scenariosCompleted: number;
+    totalCluesSpotted: number;
+  };
+}
+
 

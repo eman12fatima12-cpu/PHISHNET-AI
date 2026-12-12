@@ -1,7 +1,9 @@
 import { useState } from 'react';
-import { Lock, Palette, Settings, Terminal } from 'lucide-react';
+import { Lock, Palette, Settings, Smartphone, Terminal } from 'lucide-react';
+import { useOnlineStatus } from '../../hooks/usePWAInstall';
 import type { UserProfile } from '../../types/phishnet';
 import { apiRequest } from '../../utils/api';
+import { PWAInstallButton } from '../PWAInstallButton';
 import { ThemeToggle, type ThemeMode } from '../ThemeToggle';
 
 interface SettingsViewProps {
@@ -13,6 +15,7 @@ interface SettingsViewProps {
 }
 
 export function SettingsView({ token, user, theme, onToggleTheme, onUserUpdated }: SettingsViewProps) {
+  const isOnline = useOnlineStatus();
   const [fullName, setFullName] = useState(user.fullName);
   const [organization, setOrganization] = useState(user.organization);
   const [role, setRole] = useState(user.role);
@@ -42,22 +45,42 @@ export function SettingsView({ token, user, theme, onToggleTheme, onUserUpdated 
 
   return (
     <div className="space-y-6">
-      {/* Theme Appearance Card */}
-      <div className="glass-surface rounded-xl p-6 flex flex-wrap items-center justify-between gap-4">
-        <div className="flex items-center gap-3">
-          <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-cyan-500/15 border border-cyan-500/30">
-            <Palette className="h-5 w-5 text-cyan-600 dark:text-cyan-400" aria-hidden="true" />
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        {/* Theme Appearance Card */}
+        <div className="glass-surface rounded-xl p-6 flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-cyan-500/15 border border-cyan-500/30">
+              <Palette className="h-5 w-5 text-cyan-600 dark:text-cyan-400" aria-hidden="true" />
+            </div>
+            <div>
+              <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
+                Workspace Theme Appearance
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Currently active: <span className="font-semibold capitalize">{theme} mode</span>. Switch anytime without losing state.
+              </p>
+            </div>
           </div>
-          <div>
-            <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
-              Workspace Theme Appearance
-            </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              Currently active: <span className="font-semibold capitalize">{theme} mode</span>. Switch anytime without losing session state.
-            </p>
-          </div>
+          <ThemeToggle theme={theme} onToggle={onToggleTheme} />
         </div>
-        <ThemeToggle theme={theme} onToggle={onToggleTheme} />
+
+        {/* Offline PWA & Mobile Installation Card */}
+        <div className="glass-surface rounded-xl p-6 flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-blue-600/15 border border-blue-500/30 shrink-0">
+              <Smartphone className="h-5 w-5 text-blue-600 dark:text-blue-400" aria-hidden="true" />
+            </div>
+            <div>
+              <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
+                Mobile App &amp; Offline Engine ({isOnline ? 'Online' : 'Offline Mode'})
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                All ML models and simulation drills run locally on-device after first visit to scale for 20,000+ users.
+              </p>
+            </div>
+          </div>
+          <PWAInstallButton />
+        </div>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">

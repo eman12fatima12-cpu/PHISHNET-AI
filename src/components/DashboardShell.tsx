@@ -1,7 +1,8 @@
-import { useState } from 'react';
+import { Suspense, lazy, useState } from 'react';
 import {
   BarChart3,
   BrainCircuit,
+  Crosshair,
   FileText,
   Globe,
   GraduationCap,
@@ -13,22 +14,25 @@ import {
   Menu,
   MessageSquareWarning,
   Settings,
-  Shield,
   X,
 } from 'lucide-react';
 import type { UserProfile } from '../types/phishnet';
+import { PhishNetLogo } from './PhishNetLogo';
+import { OfflineIndicator, PWAInstallBanner, PWAInstallButton } from './PWAInstallButton';
 import { ThemeToggle, type ThemeMode } from './ThemeToggle';
-import { AnalyticsView } from './views/AnalyticsView';
-import { EmailScannerView } from './views/EmailScannerView';
-import { HistoryView } from './views/HistoryView';
-import { MessageScannerView } from './views/MessageScannerView';
-import { OverviewView } from './views/OverviewView';
-import { ReportsView } from './views/ReportsView';
-import { SecurityAwarenessView } from './views/SecurityAwarenessView';
-import { SettingsView } from './views/SettingsView';
-import { ThreatIntelligenceView } from './views/ThreatIntelligenceView';
-import { UrlAnalyzerView } from './views/UrlAnalyzerView';
-import { WebsiteDetectorView } from './views/WebsiteDetectorView';
+
+const AnalyticsView = lazy(() => import('./views/AnalyticsView').then((m) => ({ default: m.AnalyticsView })));
+const EmailScannerView = lazy(() => import('./views/EmailScannerView').then((m) => ({ default: m.EmailScannerView })));
+const HistoryView = lazy(() => import('./views/HistoryView').then((m) => ({ default: m.HistoryView })));
+const MessageScannerView = lazy(() => import('./views/MessageScannerView').then((m) => ({ default: m.MessageScannerView })));
+const OverviewView = lazy(() => import('./views/OverviewView').then((m) => ({ default: m.OverviewView })));
+const PhishingSimulationView = lazy(() => import('./views/PhishingSimulationView').then((m) => ({ default: m.PhishingSimulationView })));
+const ReportsView = lazy(() => import('./views/ReportsView').then((m) => ({ default: m.ReportsView })));
+const SecurityAwarenessView = lazy(() => import('./views/SecurityAwarenessView').then((m) => ({ default: m.SecurityAwarenessView })));
+const SettingsView = lazy(() => import('./views/SettingsView').then((m) => ({ default: m.SettingsView })));
+const ThreatIntelligenceView = lazy(() => import('./views/ThreatIntelligenceView').then((m) => ({ default: m.ThreatIntelligenceView })));
+const UrlAnalyzerView = lazy(() => import('./views/UrlAnalyzerView').then((m) => ({ default: m.UrlAnalyzerView })));
+const WebsiteDetectorView = lazy(() => import('./views/WebsiteDetectorView').then((m) => ({ default: m.WebsiteDetectorView })));
 
 export type DashboardTab =
   | 'overview'
@@ -38,6 +42,7 @@ export type DashboardTab =
   | 'website'
   | 'message'
   | 'intelligence'
+  | 'simulation'
   | 'awareness'
   | 'history'
   | 'reports'
@@ -51,6 +56,7 @@ const NAV_ITEMS: Array<{ id: DashboardTab; label: string; Icon: typeof LayoutDas
   { id: 'website', label: 'Website Detector', Icon: Globe },
   { id: 'message', label: 'Message Scanner', Icon: MessageSquareWarning },
   { id: 'intelligence', label: 'AI Threat Intelligence', Icon: BrainCircuit },
+  { id: 'simulation', label: 'Phishing Simulator', Icon: Crosshair },
   { id: 'awareness', label: 'Security Awareness', Icon: GraduationCap },
   { id: 'history', label: 'Analysis History', Icon: History },
   { id: 'reports', label: 'Security Reports', Icon: FileText },
@@ -89,13 +95,8 @@ export function DashboardShell({
     <div className="min-h-screen bg-slate-50 dark:bg-[#070B14] text-slate-900 dark:text-slate-100 flex">
       {/* Desktop Sidebar (256px) */}
       <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 border-r border-slate-200 dark:border-slate-800/80 bg-white dark:bg-[#0A101E]">
-        <div className="flex items-center gap-2.5 px-5 py-5 border-b border-slate-200 dark:border-slate-800/80">
-          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-blue-600/15 dark:bg-blue-600/20 border border-blue-500/30 dark:border-blue-500/40">
-            <Shield className="h-4 w-4 text-blue-600 dark:text-blue-400" aria-hidden="true" />
-          </div>
-          <span className="font-display text-base font-bold tracking-tight text-slate-900 dark:text-white">
-            PHISHNET AI
-          </span>
+        <div className="flex items-center px-5 py-4 border-b border-slate-200 dark:border-slate-800/80">
+          <PhishNetLogo size="sm" showSubtitle />
         </div>
 
         <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-1" aria-label="Dashboard modules">
@@ -129,7 +130,7 @@ export function DashboardShell({
             <div className="flex items-center gap-2.5 min-w-0">
               {!avatarFailed ? (
                 <img
-                  src="/src/assets/images/avatar_analyst_1796875921847.jpg"
+                  src={`${import.meta.env.BASE_URL}src/assets/images/avatar_analyst_1796875921847.jpg`}
                   alt={user.fullName}
                   referrerPolicy="no-referrer"
                   onError={() => setAvatarFailed(true)}
@@ -168,7 +169,7 @@ export function DashboardShell({
           <div className="fixed inset-0 bg-black/60" onClick={() => setMobileNavOpen(false)} />
           <div className="relative z-10 w-64 bg-white dark:bg-[#0A101E] border-r border-slate-200 dark:border-slate-800 flex flex-col">
             <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 dark:border-slate-800">
-              <span className="font-display text-base font-bold text-slate-900 dark:text-white">PHISHNET AI</span>
+              <PhishNetLogo size="sm" />
               <button
                 type="button"
                 onClick={() => setMobileNavOpen(false)}
@@ -214,68 +215,156 @@ export function DashboardShell({
 
       {/* Main Content Area */}
       <div className="flex-1 lg:pl-64 flex flex-col min-w-0">
-        <header className="sticky top-0 z-30 border-b border-slate-200 dark:border-slate-800/80 bg-white/90 dark:bg-[#070B14]/90 backdrop-blur-md px-6 py-4 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3 min-w-0">
-            <button
-              type="button"
-              onClick={() => setMobileNavOpen(true)}
-              aria-label="Open navigation menu"
-              className="lg:hidden rounded-lg border border-slate-300 dark:border-slate-800 p-2 text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white cursor-pointer"
-            >
-              <Menu className="h-4 w-4" aria-hidden="true" />
-            </button>
-            <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 truncate">
-              <span>Workspace</span>
-              <span aria-hidden="true">/</span>
-              <span className="font-medium text-slate-900 dark:text-white truncate">{activeNav.label}</span>
+        <header className="sticky top-0 z-30 border-b border-slate-200 dark:border-slate-800/80 bg-white/90 dark:bg-[#070B14]/90 backdrop-blur-md">
+          <div className="px-4 sm:px-6 py-3.5 flex items-center justify-between gap-4">
+            <div className="flex items-center gap-3 min-w-0">
+              <button
+                type="button"
+                onClick={() => setMobileNavOpen(true)}
+                aria-label="Open navigation menu"
+                className="lg:hidden rounded-lg border border-slate-300 dark:border-slate-800 p-2 text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+              >
+                <Menu className="h-4 w-4" aria-hidden="true" />
+              </button>
+              <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 truncate">
+                <span>Workspace</span>
+                <span aria-hidden="true">/</span>
+                <span className="font-medium text-slate-900 dark:text-white truncate">{activeNav.label}</span>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2.5 shrink-0">
+              <PWAInstallButton variant="compact" />
+              <ThemeToggle theme={theme} onToggle={onToggleTheme} compact />
+              {activeTab !== 'email' && (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('email')}
+                  className="rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-500 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  New Email Scan
+                </button>
+              )}
             </div>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
-            <ThemeToggle theme={theme} onToggle={onToggleTheme} />
-            {activeTab !== 'email' && (
-              <button
-                type="button"
-                onClick={() => setActiveTab('email')}
-                className="rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-500 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                New Email Scan
-              </button>
-            )}
-          </div>
+          {/* Persistent Dashboard Header PWA Install Banner */}
+          <PWAInstallBanner variant="dashboard" />
         </header>
 
-        <main className="flex-1 p-6 max-w-7xl w-full mx-auto">
-          {activeTab === 'overview' && (
-            <OverviewView token={token} onNavigate={(tab) => setActiveTab(tab as DashboardTab)} />
-          )}
-          {activeTab === 'analytics' && (
-            <AnalyticsView token={token} onNavigate={(tab) => setActiveTab(tab as DashboardTab)} />
-          )}
-          {activeTab === 'email' && <EmailScannerView token={token} user={user} />}
-          {activeTab === 'url' && <UrlAnalyzerView token={token} user={user} />}
-          {activeTab === 'website' && <WebsiteDetectorView token={token} user={user} />}
-          {activeTab === 'message' && <MessageScannerView token={token} user={user} />}
-          {activeTab === 'intelligence' && <ThreatIntelligenceView token={token} />}
-          {activeTab === 'awareness' && <SecurityAwarenessView token={token} />}
-          {activeTab === 'history' && <HistoryView token={token} user={user} />}
-          {activeTab === 'reports' && <ReportsView token={token} user={user} />}
-          {activeTab === 'settings' && (
-            <SettingsView
-              token={token}
-              user={user}
-              theme={theme}
-              onToggleTheme={onToggleTheme}
-              onUserUpdated={onUserUpdated}
-            />
-          )}
+        <main className="flex-1 p-4 sm:p-6 max-w-7xl w-full mx-auto">
+          <Suspense
+            fallback={
+              <div className="glass-surface rounded-xl p-8 text-center text-xs text-slate-500 dark:text-slate-400">
+                Loading PHISHNET AI module...
+              </div>
+            }
+          >
+            {activeTab === 'overview' && (
+              <OverviewView token={token} onNavigate={(tab) => setActiveTab(tab as DashboardTab)} />
+            )}
+            {activeTab === 'analytics' && (
+              <AnalyticsView token={token} onNavigate={(tab) => setActiveTab(tab as DashboardTab)} />
+            )}
+            {activeTab === 'email' && <EmailScannerView token={token} user={user} />}
+            {activeTab === 'url' && <UrlAnalyzerView token={token} user={user} />}
+            {activeTab === 'website' && <WebsiteDetectorView token={token} user={user} />}
+            {activeTab === 'message' && <MessageScannerView token={token} user={user} />}
+            {activeTab === 'intelligence' && <ThreatIntelligenceView token={token} />}
+            {activeTab === 'simulation' && <PhishingSimulationView token={token} />}
+            {activeTab === 'awareness' && (
+              <SecurityAwarenessView token={token} onNavigate={(tab) => setActiveTab(tab as DashboardTab)} />
+            )}
+            {activeTab === 'history' && <HistoryView token={token} user={user} />}
+            {activeTab === 'reports' && <ReportsView token={token} user={user} />}
+            {activeTab === 'settings' && (
+              <SettingsView
+                token={token}
+                user={user}
+                theme={theme}
+                onToggleTheme={onToggleTheme}
+                onUserUpdated={onUserUpdated}
+              />
+            )}
+          </Suspense>
         </main>
 
-        <footer className="border-t border-slate-200 dark:border-slate-800/80 px-6 py-4 text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center justify-between gap-3">
+        <footer className="border-t border-slate-200 dark:border-slate-800/80 px-6 pt-4 pb-24 lg:pb-4 text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center justify-between gap-3">
           <span>PHISHNET AI · Explainable Phishing &amp; Digital Threat Defense</span>
           <span>Project Team: Eman Fatima, Isha Khalid, Irha Shoukat</span>
         </footer>
       </div>
+
+      {/* Native Mobile App Bottom Navigation Bar (< lg) */}
+      <nav
+        aria-label="Mobile app navigation"
+        className="fixed bottom-0 inset-x-0 z-40 lg:hidden border-t border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-[#0A101E]/95 backdrop-blur-lg pb-[env(safe-area-inset-bottom)]"
+      >
+        <div className="grid grid-cols-5 h-16">
+          <button
+            type="button"
+            onClick={() => handleSelectTab('overview')}
+            className={`flex flex-col items-center justify-center gap-1 text-[10px] font-medium cursor-pointer ${
+              activeTab === 'overview'
+                ? 'text-blue-600 dark:text-cyan-400'
+                : 'text-slate-500 dark:text-slate-400'
+            }`}
+          >
+            <LayoutDashboard className="h-4 w-4" aria-hidden="true" />
+            <span>Home</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => handleSelectTab('email')}
+            className={`flex flex-col items-center justify-center gap-1 text-[10px] font-medium cursor-pointer ${
+              activeTab === 'email' || activeTab === 'url' || activeTab === 'website' || activeTab === 'message'
+                ? 'text-blue-600 dark:text-cyan-400'
+                : 'text-slate-500 dark:text-slate-400'
+            }`}
+          >
+            <Mail className="h-4 w-4" aria-hidden="true" />
+            <span>Scan</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => handleSelectTab('simulation')}
+            className={`flex flex-col items-center justify-center gap-1 text-[10px] font-medium cursor-pointer ${
+              activeTab === 'simulation'
+                ? 'text-blue-600 dark:text-cyan-400'
+                : 'text-slate-500 dark:text-slate-400'
+            }`}
+          >
+            <Crosshair className="h-4 w-4" aria-hidden="true" />
+            <span>Simulate</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => handleSelectTab('analytics')}
+            className={`flex flex-col items-center justify-center gap-1 text-[10px] font-medium cursor-pointer ${
+              activeTab === 'analytics'
+                ? 'text-blue-600 dark:text-cyan-400'
+                : 'text-slate-500 dark:text-slate-400'
+            }`}
+          >
+            <BarChart3 className="h-4 w-4" aria-hidden="true" />
+            <span>Trends</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setMobileNavOpen(true)}
+            className={`flex flex-col items-center justify-center gap-1 text-[10px] font-medium cursor-pointer ${
+              mobileNavOpen
+                ? 'text-blue-600 dark:text-cyan-400'
+                : 'text-slate-500 dark:text-slate-400'
+            }`}
+          >
+            <Menu className="h-4 w-4" aria-hidden="true" />
+            <span>All Tools</span>
+          </button>
+        </div>
+      </nav>
+
+      <OfflineIndicator />
     </div>
   );
 }
