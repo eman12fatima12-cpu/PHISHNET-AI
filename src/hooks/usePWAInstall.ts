@@ -96,6 +96,11 @@ export function usePWAInstall() {
     }
   }, []);
 
+  const [swReady, setSwReady] = useState<boolean>(() => {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return false;
+    return Boolean(navigator.serviceWorker.controller);
+  });
+
   useEffect(() => {
     if (typeof window === 'undefined') return;
 
@@ -104,6 +109,21 @@ export function usePWAInstall() {
     };
     promptSubscribers.add(subscriber);
     setDeferredPrompt(capturedInstallPrompt);
+
+    let active = true;
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.ready
+        .then(() => {
+          if (active) setSwReady(true);
+        })
+        .catch(() => {
+          // ignore service worker errors
+        });
+    }
+
+    const handleControllerChange = () => {
+      if (active) setSwReady(true);
+    };
 
     const mediaQuery = window.matchMedia('(display-mode: standalone)');
     const handleDisplayMode = () => {
@@ -118,11 +138,14 @@ export function usePWAInstall() {
       setIsInstalled(true);
     };
 
+    navigator.serviceWorker?.addEventListener('controllerchange', handleControllerChange);
     mediaQuery.addEventListener('change', handleDisplayMode);
     window.addEventListener('appinstalled', handleAppInstalled);
 
     return () => {
+      active = false;
       promptSubscribers.delete(subscriber);
+      navigator.serviceWorker?.removeEventListener('controllerchange', handleControllerChange);
       mediaQuery.removeEventListener('change', handleDisplayMode);
       window.removeEventListener('appinstalled', handleAppInstalled);
     };
@@ -144,6 +167,7 @@ export function usePWAInstall() {
     isInstalled,
     isIOS,
     isInIframe,
+    swReady,
     wantsInstallPrompt,
     standaloneInstallUrl,
     promptInstall,

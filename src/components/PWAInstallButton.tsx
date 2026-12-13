@@ -1,10 +1,11 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Check,
   Download,
   ExternalLink,
   MonitorSmartphone,
+  RefreshCw,
   Share,
   Smartphone,
   WifiOff,
@@ -27,6 +28,7 @@ function AppInstallGuideModal({
   onClose,
   isInIframe,
   isIOS,
+  swReady,
   canInstallNatively,
   standaloneInstallUrl,
   onNativePrompt,
@@ -36,6 +38,7 @@ function AppInstallGuideModal({
   onClose: () => void;
   isInIframe: boolean;
   isIOS: boolean;
+  swReady: boolean;
   canInstallNatively: boolean;
   standaloneInstallUrl: string;
   onNativePrompt: () => Promise<void>;
@@ -78,7 +81,7 @@ function AppInstallGuideModal({
         {canInstallNatively ? (
           <div className="space-y-3">
             <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-              Your browser is ready to install PHISHNET AI directly as a standalone offline application with its own desktop/home-screen icon.
+              Your browser is ready to install PHISHNET AI directly as a standalone offline application with its own desktop or home-screen icon.
             </p>
             <button
               type="button"
@@ -86,7 +89,7 @@ function AppInstallGuideModal({
               className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-gradient-to-r from-blue-600 to-cyan-600 py-2.5 text-xs font-semibold text-white hover:from-blue-500 hover:to-cyan-500 transition-colors cursor-pointer"
             >
               <Download className="h-4 w-4" aria-hidden="true" />
-              Confirm Native App Install
+              Install PHISHNET AI App Now
             </button>
           </div>
         ) : isInIframe ? (
@@ -139,7 +142,7 @@ function AppInstallGuideModal({
           <div className="space-y-3">
             <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60 p-3.5 space-y-2 text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
               <div>
-                1. <strong>Edge / Chrome Desktop:</strong> Click the <strong>Install App</strong> icon at the right side of the browser address bar, or open menu → <strong>Apps → Install PHISHNET AI</strong>.
+                1. <strong>Chrome / Edge Desktop:</strong> Click the <strong>Install</strong> icon at the right side of the address bar, or open browser menu (<strong>⋮</strong>) → <strong>Cast, save, and share / Apps → Install PHISHNET AI</strong>.
               </div>
               <div>
                 2. <strong>Android Chrome / Edge:</strong> Tap <strong>⋮ Menu</strong> → <strong>Install app</strong> or <strong>Add to Home screen</strong>.
@@ -148,6 +151,16 @@ function AppInstallGuideModal({
                 3. Launch PHISHNET AI directly from your desktop Start Menu, Dock, or phone Home Screen 100% offline.
               </div>
             </div>
+            {swReady && (
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="w-full inline-flex items-center justify-center gap-2 rounded-lg border border-cyan-500/40 bg-cyan-50 dark:bg-cyan-500/10 py-2.5 text-xs font-semibold text-cyan-800 dark:text-cyan-300 hover:bg-cyan-100 dark:hover:bg-cyan-500/20 transition-colors cursor-pointer"
+              >
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                Refresh Page to Trigger Native Install Prompt
+              </button>
+            )}
           </div>
         )}
 
@@ -184,6 +197,7 @@ export function PWAInstallButton({ variant = 'secondary', onLaunchApp }: PWAInst
     isInstalled,
     isIOS,
     isInIframe,
+    swReady,
     standaloneInstallUrl,
     promptInstall,
   } = usePWAInstall();
@@ -224,6 +238,7 @@ export function PWAInstallButton({ variant = 'secondary', onLaunchApp }: PWAInst
         onClose={() => setShowGuide(false)}
         isInIframe={isInIframe}
         isIOS={isIOS}
+        swReady={swReady}
         canInstallNatively={canInstallNatively}
         standaloneInstallUrl={standaloneInstallUrl}
         onLaunchApp={onLaunchApp}
@@ -242,11 +257,32 @@ export function PWAInstallBanner({ variant = 'landing', onLaunchApp }: PWAInstal
     isInstalled,
     isIOS,
     isInIframe,
+    swReady,
     wantsInstallPrompt,
     standaloneInstallUrl,
     promptInstall,
   } = usePWAInstall();
   const [showGuide, setShowGuide] = useState(false);
+  const [autoOpenedForQuery, setAutoOpenedForQuery] = useState(false);
+
+  useEffect(() => {
+    if (variant !== 'landing' || !wantsInstallPrompt || isInstalled || isInIframe || autoOpenedForQuery) {
+      return;
+    }
+    if (canInstallNatively) {
+      setShowGuide(true);
+      setAutoOpenedForQuery(true);
+      return;
+    }
+    if (!swReady) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setShowGuide(true);
+      setAutoOpenedForQuery(true);
+    }, 1100);
+    return () => window.clearTimeout(timer);
+  }, [variant, wantsInstallPrompt, isInstalled, isInIframe, autoOpenedForQuery, canInstallNatively, swReady]);
 
   if (isInstalled) {
     return null;
@@ -310,6 +346,7 @@ export function PWAInstallBanner({ variant = 'landing', onLaunchApp }: PWAInstal
           onClose={() => setShowGuide(false)}
           isInIframe={isInIframe}
           isIOS={isIOS}
+          swReady={swReady}
           canInstallNatively={canInstallNatively}
           standaloneInstallUrl={standaloneInstallUrl}
           onLaunchApp={onLaunchApp}
@@ -375,6 +412,7 @@ export function PWAInstallBanner({ variant = 'landing', onLaunchApp }: PWAInstal
         onClose={() => setShowGuide(false)}
         isInIframe={isInIframe}
         isIOS={isIOS}
+        swReady={swReady}
         canInstallNatively={canInstallNatively}
         standaloneInstallUrl={standaloneInstallUrl}
         onLaunchApp={onLaunchApp}

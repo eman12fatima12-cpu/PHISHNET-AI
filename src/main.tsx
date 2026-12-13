@@ -4,6 +4,19 @@ import App from './App.tsx';
 import './index.css';
 
 if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
+  if (import.meta.env.BASE_URL === '/') {
+    navigator.serviceWorker
+      .getRegistrations()
+      .then((registrations) => {
+        for (const reg of registrations) {
+          if (reg.scope.includes('/PHISHNET-AI')) {
+            reg.unregister().catch(() => {});
+          }
+        }
+      })
+      .catch(() => {});
+  }
+
   registerSW({
     immediate: true,
     onOfflineReady() {

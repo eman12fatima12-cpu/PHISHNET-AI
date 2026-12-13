@@ -6,24 +6,22 @@ import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
+  const basePath =
+    process.env.GITHUB_ACTIONS === 'true' || process.env.VITE_BASE_PATH === '/PHISHNET-AI/'
+      ? '/PHISHNET-AI/'
+      : '/';
+
   return {
-    base: '/PHISHNET-AI/',
+    base: basePath,
     plugins: [
       react(),
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
-        includeAssets: [
-          'favicon.ico',
-          'apple-touch-icon.png',
-          'icon.svg',
-          'pwa-192x192.png',
-          'pwa-512x512.png',
-          'pwa-maskable-512x512.png',
-          'assets/aistudio/PhishNet_AI_Cyber_Defense_Banner_12c33e4f.png',
-        ],
+        useCredentials: true,
+        includeAssets: [],
         manifest: {
-          id: '/',
+          id: basePath,
           name: 'PHISHNET AI — Cyber Threat Defense',
           short_name: 'PhishNet AI',
           description:
@@ -31,31 +29,42 @@ export default defineConfig(() => {
           theme_color: '#070B14',
           background_color: '#070B14',
           display: 'standalone',
-          start_url: '/',
-          scope: '/',
+          orientation: 'any',
+          start_url: basePath,
+          scope: basePath,
           icons: [
             {
-              src: '/pwa-192x192.png',
+              src: `${basePath}pwa-192x192.png`,
               sizes: '192x192',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/pwa-512x512.png',
+              src: `${basePath}pwa-512x512.png`,
               sizes: '512x512',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/pwa-maskable-512x512.png',
+              src: `${basePath}pwa-maskable-512x512.png`,
               sizes: '512x512',
               type: 'image/png',
               purpose: 'maskable',
             },
           ],
+          screenshots: [
+            {
+              src: `${basePath}assets/aistudio/PhishNet_AI_Cyber_Defense_Banner_12c33e4f.png`,
+              sizes: '1536x1024',
+              type: 'image/png',
+              form_factor: 'wide',
+              label: 'PHISHNET AI — Intelligent Phishing Defense & Threat Detection',
+            },
+          ],
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,jpg,woff,woff2}'],
+          globIgnores: ['assets/aistudio/image_*.png'],
           maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
           navigateFallback: 'index.html',
           navigateFallbackDenylist: [/^\/api\//],
@@ -92,7 +101,7 @@ export default defineConfig(() => {
         },
         devOptions: {
           enabled: true,
-          type: 'module',
+          type: 'classic',
         },
       }),
       // Copies src/assets into dist/ so root-relative URLs like
