@@ -17,9 +17,14 @@ import {
 import { mlEngine } from './server/ml/engine.ts';
 import { seedInitialWorkspaceForUser } from './server/seedUserWorkspace.ts';
 import {
+  clearSessionCookie,
   createAuthToken,
+  extractAuthToken,
   hashPassword,
   requireAuth,
+  setSessionCookie,
+  verifyAuthToken,
+  verifyCsrfForCookieMutation,
   verifyPassword,
   type AuthenticatedRequest,
 } from './server/security/auth.ts';
@@ -234,6 +239,7 @@ app.post('/api/auth/register', authLimiter, (req, res) => {
     created_at: string;
   };
 
+  setSessionCookie(res, token);
   res.status(201).json({
     token,
     user: {
@@ -276,6 +282,7 @@ app.post('/api/auth/login', authLimiter, (req, res) => {
   }
 
   const token = createAuthToken(row.id, row.email);
+  setSessionCookie(res, token);
   res.json({
     token,
     user: {
@@ -287,6 +294,65 @@ app.post('/api/auth/login', authLimiter, (req, res) => {
       createdAt: row.created_at,
     },
   });
+});
+
+app.get('/api/auth/session', (req, res) => {
+  const extracted = extractAuthToken(req);
+  if (!extracted) {
+    res.json({ authenticated: false, token: null, user: null });
+    return;
+  }
+
+  const payload = verifyAuthToken(extracted.token);
+  if (!payload) {
+    clearSessionCookie(res);
+    res.json({ authenticated: false, token: null, user: null });
+    return;
+  }
+
+  const row = db
+    .prepare('SELECT id, email, full_name, role, organization, created_at FROM users WHERE id = ?')
+    .get(payload.uid) as
+    | {
+        id: number;
+        email: string;
+        full_name: string;
+        role: string;
+        organization: string;
+        created_at: string;
+      }
+    | undefined;
+
+  if (!row) {
+    clearSessionCookie(res);
+    res.json({ authenticated: false, token: null, user: null });
+    return;
+  }
+
+  const refreshedToken = createAuthToken(row.id, row.email);
+  setSessionCookie(res, refreshedToken);
+  res.json({
+    authenticated: true,
+    token: refreshedToken,
+    user: {
+      id: row.id,
+      email: row.email,
+      fullName: row.full_name,
+      role: row.role,
+      organization: row.organization,
+      createdAt: row.created_at,
+    },
+  });
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  const extracted = extractAuthToken(req);
+  if (extracted?.source === 'cookie' && !verifyCsrfForCookieMutation(req)) {
+    res.status(403).json({ error: 'Cross-site request validation failed.' });
+    return;
+  }
+  clearSessionCookie(res);
+  res.json({ loggedOut: true });
 });
 
 app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {

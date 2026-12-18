@@ -31,9 +31,16 @@ import type {
 } from '../types/phishnet';
 import { inferTargetDepartment } from './departmentClassifier';
 import { parseEmailTextFields } from './emailHeaderParser';
+import {
+  clearSessionContinuity,
+  getSessionContinuity,
+  LEGACY_LOCALSTORAGE_KEY,
+  loadRootStoreFromIdb,
+  saveRootStoreToIdb,
+} from './offlineDb';
 import { parseAndValidateUrl } from './urlParser';
 
-const STORAGE_KEY = 'phishnet-offline-workspace-v1';
+const STORAGE_KEY = LEGACY_LOCALSTORAGE_KEY;
 
 interface StoredUserAccount {
   profile: UserProfile;
@@ -106,7 +113,10 @@ function ensureGraphInitialized(indicators: ThreatIndicatorEntry[]): void {
   }
 }
 
-function loadStore(): OfflineRootStore {
+let hydratedStore: OfflineRootStore | null = null;
+let hydrationPromise: Promise<OfflineRootStore> | null = null;
+
+function loadStoreSyncFallback(): OfflineRootStore {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
@@ -128,12 +138,32 @@ function loadStore(): OfflineRootStore {
   return initial;
 }
 
-function saveStore(store: OfflineRootStore): void {
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(store));
-  } catch {
-    // ignore quota errors
+async function ensureStoreHydrated(): Promise<OfflineRootStore> {
+  if (hydratedStore) return hydratedStore;
+  if (!hydrationPromise) {
+    hydrationPromise = (async () => {
+      try {
+        const fromIdb = await loadRootStoreFromIdb<OfflineRootStore>();
+        if (fromIdb && Array.isArray(fromIdb.users) && fromIdb.workspaces) {
+          ensureGraphInitialized(fromIdb.indicators || INITIAL_INDICATORS);
+          hydratedStore = fromIdb;
+          return fromIdb;
+        }
+      } catch {
+        // fallback cleanly
+      }
+      const fallback = loadStoreSyncFallback();
+      hydratedStore = fallback;
+      void saveRootStoreToIdb(fallback);
+      return fallback;
+    })();
   }
+  return hydrationPromise;
+}
+
+function saveStore(store: OfflineRootStore): void {
+  hydratedStore = store;
+  void saveRootStoreToIdb(store);
 }
 
 async function hashSecret(secret: string, salt: string): Promise<string> {
@@ -366,18 +396,146 @@ function createSeedWorkspace(): StoredWorkspaceData {
   return ws;
 }
 
-function getOrSeedWorkspace(store: OfflineRootStore, userId: number): StoredWorkspaceData {
+function getOrSeedWorkspace(store: OfflineRootStore, userId: number, skipSeed = false): StoredWorkspaceData {
   if (!store.workspaces[userId]) {
-    store.workspaces[userId] = createSeedWorkspace();
+    store.workspaces[userId] = skipSeed
+      ? {
+          nextId: 1,
+          history: [],
+          details: {},
+          reports: [],
+          awareness: [],
+          simulations: [],
+        }
+      : createSeedWorkspace();
     saveStore(store);
   }
   return store.workspaces[userId];
 }
 
-function resolveUserIdFromToken(store: OfflineRootStore, token?: string | null): number {
+function ensureMirrorUser(store: OfflineRootStore, profile: UserProfile): { userId: number; ws: StoredWorkspaceData } {
+  const email = profile.email.trim().toLowerCase();
+  let existing = store.users.find((u) => u.profile.email === email);
+  if (!existing) {
+    const nextId = store.users.reduce((m, u) => Math.max(m, u.profile.id), 0) + 1;
+    existing = {
+      profile: {
+        ...profile,
+        id: nextId,
+        email,
+      },
+      passwordHash: '',
+    };
+    store.users.push(existing);
+  } else {
+    existing.profile = {
+      ...existing.profile,
+      fullName: profile.fullName,
+      role: profile.role,
+      organization: profile.organization,
+    };
+  }
+  const ws = getOrSeedWorkspace(store, existing.profile.id, true);
+  return { userId: existing.profile.id, ws };
+}
+
+export async function mirrorUserToOfflineStore(profile: UserProfile): Promise<void> {
+  const store = await ensureStoreHydrated();
+  ensureMirrorUser(store, profile);
+  saveStore(store);
+}
+
+export async function mirrorWorkspaceSliceToOfflineStore(
+  userEmail: string,
+  slice: {
+    history?: HistoryRecord[];
+    detail?: { id: number; data: unknown; historyRecord?: HistoryRecord };
+    reports?: SecurityReportRecord[];
+    awareness?: AwarenessProgressItem[];
+    simulations?: SimulationAttemptRecord[];
+  }
+): Promise<void> {
+  const normalized = userEmail.trim().toLowerCase();
+  if (!normalized) return;
+  const store = await ensureStoreHydrated();
+  let userAcc = store.users.find((u) => u.profile.email === normalized);
+  if (!userAcc) {
+    const nextId = store.users.reduce((m, u) => Math.max(m, u.profile.id), 0) + 1;
+    userAcc = {
+      profile: {
+        id: nextId,
+        email: normalized,
+        fullName: 'Security Analyst',
+        role: 'Security Analyst',
+        organization: 'PHISHNET Workspace',
+        createdAt: new Date().toISOString(),
+      },
+      passwordHash: '',
+    };
+    store.users.push(userAcc);
+  }
+
+  const ws = getOrSeedWorkspace(store, userAcc.profile.id, true);
+
+  if (Array.isArray(slice.history)) {
+    const existingById = new Map(ws.history.map((item) => [item.id, item]));
+    for (const rec of slice.history) {
+      existingById.set(rec.id, rec);
+      if (rec.id >= ws.nextId) ws.nextId = rec.id + 1;
+    }
+    ws.history = Array.from(existingById.values()).sort((a, b) =>
+      b.createdAt.localeCompare(a.createdAt)
+    );
+  }
+
+  if (slice.detail) {
+    ws.details[slice.detail.id] = slice.detail.data;
+    if (slice.detail.id >= ws.nextId) ws.nextId = slice.detail.id + 1;
+    if (slice.detail.historyRecord && !ws.history.some((h) => h.id === slice.detail!.historyRecord!.id)) {
+      ws.history.unshift(slice.detail.historyRecord);
+    }
+  }
+
+  if (Array.isArray(slice.reports)) {
+    const reportMap = new Map(ws.reports.map((r) => [r.id, r]));
+    for (const r of slice.reports) {
+      reportMap.set(r.id, r);
+    }
+    ws.reports = Array.from(reportMap.values()).sort((a, b) =>
+      b.createdAt.localeCompare(a.createdAt)
+    );
+  }
+
+  if (Array.isArray(slice.awareness)) {
+    const awarenessMap = new Map(ws.awareness.map((a) => [a.lessonId, a]));
+    for (const a of slice.awareness) {
+      awarenessMap.set(a.lessonId, a);
+    }
+    ws.awareness = Array.from(awarenessMap.values());
+  }
+
+  if (Array.isArray(slice.simulations)) {
+    const simMap = new Map(ws.simulations.map((s) => [s.id, s]));
+    for (const s of slice.simulations) {
+      simMap.set(s.id, s);
+    }
+    ws.simulations = Array.from(simMap.values()).sort((a, b) =>
+      b.createdAt.localeCompare(a.createdAt)
+    );
+  }
+
+  saveStore(store);
+}
+
+function resolveUserIdFromToken(store: OfflineRootStore, token?: string | null, continuityEmail?: string | null): number {
   if (token && token.startsWith('offline:')) {
-    const email = token.slice('offline:'.length).toLowerCase();
+    const email = token.slice('offline:'.length).trim().toLowerCase();
     const found = store.users.find((u) => u.profile.email === email);
+    if (found) return found.profile.id;
+  }
+  if (continuityEmail) {
+    const normalized = continuityEmail.trim().toLowerCase();
+    const found = store.users.find((u) => u.profile.email === normalized);
     if (found) return found.profile.id;
   }
   if (store.users.length > 0) {
@@ -496,7 +654,7 @@ export async function handleOfflineApiRequest<T>(
   const pathname = urlObj.pathname;
   const method = (options.method || 'GET').toUpperCase();
   const body = (options.body || {}) as Record<string, unknown>;
-  const store = loadStore();
+  const store = await ensureStoreHydrated();
   const engine = getEngine();
 
   if (pathname === '/api/health') {
@@ -613,8 +771,34 @@ export async function handleOfflineApiRequest<T>(
     } as T;
   }
 
-  const userId = resolveUserIdFromToken(store, options.token);
+  if (pathname === '/api/auth/session' && method === 'GET') {
+    const continuity = await getSessionContinuity();
+    if (!continuity || !continuity.user) {
+      return { authenticated: false, token: null, user: null } as T;
+    }
+    ensureMirrorUser(store, continuity.user);
+    saveStore(store);
+    return {
+      authenticated: true,
+      token: `offline:${continuity.user.email}`,
+      user: continuity.user,
+    } as T;
+  }
+
+  if (pathname === '/api/auth/logout' && method === 'POST') {
+    await clearSessionContinuity();
+    return { loggedOut: true } as T;
+  }
+
+  const continuity = await getSessionContinuity();
+  const userId = resolveUserIdFromToken(store, options.token, continuity?.email);
   const ws = getOrSeedWorkspace(store, userId);
+
+  if (pathname === '/api/auth/me' && method === 'GET') {
+    const userAcc = store.users.find((u) => u.profile.id === userId);
+    if (!userAcc) throw new Error('Account not found.');
+    return { user: userAcc.profile } as T;
+  }
 
   if (pathname === '/api/auth/profile' && method === 'PATCH') {
     const userAcc = store.users.find((u) => u.profile.id === userId);

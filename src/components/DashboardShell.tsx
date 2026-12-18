@@ -1,4 +1,4 @@
-import { Suspense, lazy, useState } from 'react';
+import { Suspense, lazy, useEffect, useState } from 'react';
 import {
   BarChart3,
   BrainCircuit,
@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import type { UserProfile } from '../types/phishnet';
+import { updateSavedActiveTab } from '../utils/offlineDb';
 import { PhishNetLogo } from './PhishNetLogo';
 import { OfflineIndicator, PWAInstallBanner, PWAInstallButton } from './PWAInstallButton';
 import { ThemeToggle, type ThemeMode } from './ThemeToggle';
@@ -67,6 +68,8 @@ interface DashboardShellProps {
   token: string;
   user: UserProfile;
   theme: ThemeMode;
+  initialTab?: DashboardTab;
+  onTabChange?: (tab: DashboardTab) => void;
   onToggleTheme: () => void;
   onUserUpdated: (user: UserProfile) => void;
   onSignOut: () => void;
@@ -76,19 +79,29 @@ export function DashboardShell({
   token,
   user,
   theme,
+  initialTab,
+  onTabChange,
   onToggleTheme,
   onUserUpdated,
   onSignOut,
 }: DashboardShellProps) {
-  const [activeTab, setActiveTab] = useState<DashboardTab>('overview');
+  const [activeTab, setActiveTab] = useState<DashboardTab>(initialTab || 'overview');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [avatarFailed, setAvatarFailed] = useState(false);
+
+  useEffect(() => {
+    if (initialTab) {
+      setActiveTab(initialTab);
+    }
+  }, [initialTab]);
 
   const activeNav = NAV_ITEMS.find((item) => item.id === activeTab) || NAV_ITEMS[0];
 
   function handleSelectTab(tab: DashboardTab) {
     setActiveTab(tab);
     setMobileNavOpen(false);
+    onTabChange?.(tab);
+    void updateSavedActiveTab(tab);
   }
 
   return (
@@ -239,7 +252,7 @@ export function DashboardShell({
               {activeTab !== 'email' && (
                 <button
                   type="button"
-                  onClick={() => setActiveTab('email')}
+                  onClick={() => handleSelectTab('email')}
                   className="rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-500 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   New Email Scan
@@ -261,10 +274,10 @@ export function DashboardShell({
             }
           >
             {activeTab === 'overview' && (
-              <OverviewView token={token} onNavigate={(tab) => setActiveTab(tab as DashboardTab)} />
+              <OverviewView token={token} onNavigate={(tab) => handleSelectTab(tab as DashboardTab)} />
             )}
             {activeTab === 'analytics' && (
-              <AnalyticsView token={token} onNavigate={(tab) => setActiveTab(tab as DashboardTab)} />
+              <AnalyticsView token={token} onNavigate={(tab) => handleSelectTab(tab as DashboardTab)} />
             )}
             {activeTab === 'email' && <EmailScannerView token={token} user={user} />}
             {activeTab === 'url' && <UrlAnalyzerView token={token} user={user} />}
@@ -273,7 +286,7 @@ export function DashboardShell({
             {activeTab === 'intelligence' && <ThreatIntelligenceView token={token} />}
             {activeTab === 'simulation' && <PhishingSimulationView token={token} />}
             {activeTab === 'awareness' && (
-              <SecurityAwarenessView token={token} onNavigate={(tab) => setActiveTab(tab as DashboardTab)} />
+              <SecurityAwarenessView token={token} onNavigate={(tab) => handleSelectTab(tab as DashboardTab)} />
             )}
             {activeTab === 'history' && <HistoryView token={token} user={user} />}
             {activeTab === 'reports' && <ReportsView token={token} user={user} />}

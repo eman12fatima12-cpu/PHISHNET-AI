@@ -74,19 +74,108 @@ export function verifyAuthToken(token: string): TokenPayload | null {
   }
 }
 
+export const SESSION_COOKIE_NAME = 'phishnet_session';
+const SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 7; // 7 days
+
+export function parseCookieHeader(cookieHeader: string | undefined): Record<string, string> {
+  const cookies: Record<string, string> = {};
+  if (!cookieHeader) return cookies;
+  for (const part of cookieHeader.split(';')) {
+    const eqIndex = part.indexOf('=');
+    if (eqIndex <= 0) continue;
+    const key = part.slice(0, eqIndex).trim();
+    const rawVal = part.slice(eqIndex + 1).trim();
+    if (!key) continue;
+    try {
+      cookies[key] = decodeURIComponent(rawVal);
+    } catch {
+      cookies[key] = rawVal;
+    }
+  }
+  return cookies;
+}
+
+export function setSessionCookie(res: Response, token: string): void {
+  const serialized = `${SESSION_COOKIE_NAME}=${encodeURIComponent(
+    token
+  )}; Path=/; Max-Age=${SESSION_MAX_AGE_SECONDS}; HttpOnly; Secure; SameSite=None; Partitioned`;
+  res.append('Set-Cookie', serialized);
+}
+
+export function clearSessionCookie(res: Response): void {
+  const serialized = `${SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None; Partitioned`;
+  res.append('Set-Cookie', serialized);
+}
+
+export function extractAuthToken(req: Request): { token: string; source: 'bearer' | 'cookie' } | null {
+  const header = req.headers.authorization;
+  if (header && header.startsWith('Bearer ')) {
+    const token = header.slice('Bearer '.length).trim();
+    if (token) return { token, source: 'bearer' };
+  }
+
+  const cookies = parseCookieHeader(req.headers.cookie);
+  const cookieToken = cookies[SESSION_COOKIE_NAME];
+  if (cookieToken) {
+    return { token: cookieToken, source: 'cookie' };
+  }
+
+  return null;
+}
+
+export function verifyCsrfForCookieMutation(req: Request): boolean {
+  const customHeader = req.headers['x-requested-with'];
+  if (typeof customHeader === 'string' && customHeader === 'PHISHNET-AI') {
+    return true;
+  }
+
+  const forwardedHost = req.headers['x-forwarded-host'];
+  const rawHost = Array.isArray(forwardedHost) ? forwardedHost[0] : forwardedHost || req.headers.host;
+  const expectedHost = rawHost ? rawHost.split(',')[0].trim().toLowerCase() : '';
+  if (!expectedHost) return false;
+
+  const origin = req.headers.origin;
+  if (typeof origin === 'string' && origin !== 'null') {
+    try {
+      return new URL(origin).host.toLowerCase() === expectedHost;
+    } catch {
+      return false;
+    }
+  }
+
+  const referer = req.headers.referer;
+  if (typeof referer === 'string') {
+    try {
+      return new URL(referer).host.toLowerCase() === expectedHost;
+    } catch {
+      return false;
+    }
+  }
+
+  return false;
+}
+
 export interface AuthenticatedRequest extends Request {
   user?: UserProfile;
 }
 
 export function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
-  const header = req.headers.authorization;
-  if (!header || !header.startsWith('Bearer ')) {
+  const extracted = extractAuthToken(req);
+  if (!extracted) {
     res.status(401).json({ error: 'Authentication required. Please sign in.' });
     return;
   }
 
-  const token = header.slice('Bearer '.length).trim();
-  const payload = verifyAuthToken(token);
+  if (
+    extracted.source === 'cookie' &&
+    !['GET', 'HEAD', 'OPTIONS'].includes(req.method.toUpperCase()) &&
+    !verifyCsrfForCookieMutation(req)
+  ) {
+    res.status(403).json({ error: 'Cross-site request validation failed.' });
+    return;
+  }
+
+  const payload = verifyAuthToken(extracted.token);
   if (!payload) {
     res.status(401).json({ error: 'Invalid or expired session token.' });
     return;
