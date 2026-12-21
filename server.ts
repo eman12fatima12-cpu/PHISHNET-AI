@@ -3,8 +3,16 @@ import express from 'express';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { createServer as createViteServer } from 'vite';
-import { db, inferTargetDepartment, initializeDatabase, recordThreatIndicatorHit } from './server/db.ts';
+import {
+  bufferThreatIndicatorHit,
+  db,
+  flushThreatIndicatorHits,
+  inferTargetDepartment,
+  initializeDatabase,
+  runInTransaction,
+} from './server/db.ts';
 import {
   AlertPriorityQueue,
   AnalysisHistoryStack,
@@ -20,12 +28,15 @@ import {
   clearSessionCookie,
   createAuthToken,
   extractAuthToken,
-  hashPassword,
+  getCachedUserById,
+  hashPasswordAsync,
+  invalidateCachedUserProfile,
   requireAuth,
+  setCachedUserProfile,
   setSessionCookie,
   verifyAuthToken,
   verifyCsrfForCookieMutation,
-  verifyPassword,
+  verifyPasswordAsync,
   type AuthenticatedRequest,
 } from './server/security/auth.ts';
 import { createRateLimiter, inspectTlsMetadataSafely, parseAndValidateUrl } from './server/security/urlGuard.ts';
@@ -51,7 +62,202 @@ mlEngine.setTlsInspector(inspectTlsMetadataSafely);
 
 const app = express();
 app.set('trust proxy', 1);
+app.disable('x-powered-by');
 app.use(express.json({ limit: '1mb' }));
+
+// Lightweight async gzip compression for JSON API payloads >= 1 KB
+app.use('/api', (req, res, next) => {
+  const acceptEncoding = String(req.headers['accept-encoding'] || '');
+  if (!acceptEncoding.includes('gzip') || req.method === 'HEAD') {
+    next();
+    return;
+  }
+  const origJson = res.json.bind(res);
+  res.json = ((body: unknown) => {
+    let serialized: string;
+    try {
+      serialized = JSON.stringify(body);
+    } catch {
+      return origJson({ error: 'Failed to serialize response payload.' });
+    }
+    if (serialized.length < 1024 || res.headersSent) {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      return res.send(serialized);
+    }
+    zlib.gzip(Buffer.from(serialized, 'utf8'), { level: 1 }, (err, compressed) => {
+      if (err || res.headersSent) {
+        if (!res.headersSent) {
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.send(serialized);
+        }
+        return;
+      }
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader('Vary', 'Accept-Encoding');
+      res.setHeader('Content-Length', String(compressed.length));
+      res.end(compressed);
+    });
+    return res;
+  }) as typeof res.json;
+  next();
+});
+
+// Express 4 wrapper so rejected async handlers never hang requests or crash the process
+function asyncHandler(
+  fn: (req: AuthenticatedRequest, res: express.Response, next: express.NextFunction) => Promise<void>
+): express.RequestHandler {
+  return (req, res, next) => {
+    Promise.resolve(fn(req as AuthenticatedRequest, res, next)).catch(next);
+  };
+}
+
+// Pre-compiled SQLite statements eliminate repeated SQL parsing overhead under 20,000+ concurrent users
+const stmtHasAnyUser = db.prepare('SELECT 1 AS exists_flag FROM users LIMIT 1');
+const stmtSelectUserIdByEmail = db.prepare('SELECT id FROM users WHERE email = ?');
+const stmtSelectUserByEmail = db.prepare(
+  'SELECT id, email, full_name, role, organization, password_hash, salt, created_at FROM users WHERE email = ?'
+);
+const stmtInsertUser = db.prepare(`
+  INSERT INTO users (email, full_name, role, organization, password_hash, salt)
+  VALUES (?, ?, 'Security Analyst', ?, ?, ?)
+`);
+const stmtUpdateUserProfile = db.prepare(
+  'UPDATE users SET full_name = ?, organization = ?, role = ? WHERE id = ?'
+);
+const stmtSelectHistoryByUser = db.prepare(`
+  SELECT id, module_type, reference_id, target_summary, department, classification,
+         risk_score, confidence, top_features_json, created_at
+  FROM analysis_history
+  WHERE user_id = ?
+  ORDER BY created_at DESC, id DESC
+  LIMIT ?
+`);
+const stmtInsertEmailAnalysis = db.prepare(`
+  INSERT INTO email_analyses (
+    user_id, subject, sender, body_preview, extracted_links_json,
+    urgency_signals_json, impersonation_signals_json, classification,
+    confidence, risk_score, explanation_json
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`);
+const stmtInsertUrlAnalysis = db.prepare(`
+  INSERT INTO url_analyses (
+    user_id, url, protocol, domain, subdomain, path, has_ip, url_length,
+    subdomain_count, suspicious_chars_count, entropy, keywords_json,
+    classification, confidence, risk_score, explanation_json
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`);
+const stmtInsertWebsiteAssessment = db.prepare(`
+  INSERT INTO website_assessments (
+    user_id, url, domain, https_enabled, tls_summary_json,
+    domain_patterns_json, risk_indicators_json, classification,
+    confidence, risk_score, explanation_json
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`);
+const stmtInsertMessageAnalysis = db.prepare(`
+  INSERT INTO message_analyses (
+    user_id, channel, message_preview, impersonation_flags_json,
+    payment_flags_json, urgency_flags_json, offer_flags_json,
+    classification, confidence, risk_score, explanation_json
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`);
+const stmtInsertHistoryRow = db.prepare(`
+  INSERT INTO analysis_history (
+    user_id, module_type, reference_id, target_summary, department, classification,
+    risk_score, confidence, top_features_json
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+`);
+const stmtDeleteHistoryRow = db.prepare('DELETE FROM analysis_history WHERE id = ? AND user_id = ?');
+const stmtSelectThreatIndicators = db.prepare(`
+  SELECT id, indicator, indicator_type, severity, weight, category, occurrences, last_seen
+  FROM threat_indicators
+  ORDER BY occurrences DESC, weight DESC
+`);
+const stmtSelectReportsByUser = db.prepare(`
+  SELECT id, title, report_type, date_from, date_to, total_scanned,
+         phishing_count, suspicious_count, safe_count, average_risk_score, created_at
+  FROM security_reports
+  WHERE user_id = ?
+  ORDER BY id DESC
+`);
+const stmtInsertReport = db.prepare(`
+  INSERT INTO security_reports (
+    user_id, title, report_type, date_from, date_to, total_scanned,
+    phishing_count, suspicious_count, safe_count, average_risk_score
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`);
+const stmtSelectAwarenessByUser = db.prepare(
+  'SELECT lesson_id, completed, quiz_score, quiz_total, updated_at FROM awareness_progress WHERE user_id = ?'
+);
+const stmtUpsertAwareness = db.prepare(`
+  INSERT INTO awareness_progress (user_id, lesson_id, completed, quiz_score, quiz_total, updated_at)
+  VALUES (?, ?, ?, ?, ?, datetime('now'))
+  ON CONFLICT(user_id, lesson_id) DO UPDATE SET
+    completed = excluded.completed,
+    quiz_score = MAX(awareness_progress.quiz_score, excluded.quiz_score),
+    quiz_total = excluded.quiz_total,
+    updated_at = datetime('now')
+`);
+const stmtSelectSimulationsByUser = db.prepare(`
+  SELECT id, scenario_id, selected_verdict, is_correct, clues_spotted, clues_total, difficulty, created_at
+  FROM simulation_attempts
+  WHERE user_id = ?
+  ORDER BY id DESC
+  LIMIT 100
+`);
+const stmtInsertSimulation = db.prepare(`
+  INSERT INTO simulation_attempts (
+    user_id, scenario_id, selected_verdict, is_correct, clues_spotted, clues_total, difficulty
+  ) VALUES (?, ?, ?, ?, ?, ?, ?)
+`);
+const stmtSelectHistoryById = db.prepare(
+  'SELECT id, module_type, reference_id, target_summary, classification, risk_score, confidence, created_at FROM analysis_history WHERE id = ? AND user_id = ?'
+);
+const stmtSelectEmailDetail = db.prepare(
+  'SELECT subject, sender, body_preview, extracted_links_json, urgency_signals_json, impersonation_signals_json, explanation_json FROM email_analyses WHERE id = ? AND user_id = ?'
+);
+const stmtSelectUrlDetail = db.prepare(
+  'SELECT url, protocol, domain, subdomain, path, has_ip, url_length, entropy, keywords_json, explanation_json FROM url_analyses WHERE id = ? AND user_id = ?'
+);
+const stmtSelectWebsiteDetail = db.prepare(
+  'SELECT url, domain, https_enabled, tls_summary_json, domain_patterns_json, risk_indicators_json, explanation_json FROM website_assessments WHERE id = ? AND user_id = ?'
+);
+const stmtSelectMessageDetail = db.prepare(
+  'SELECT channel, message_preview, impersonation_flags_json, payment_flags_json, urgency_flags_json, offer_flags_json, explanation_json FROM message_analyses WHERE id = ? AND user_id = ?'
+);
+
+// Bounded LRU inference caches prevent redundant ML scoring for repeated URLs/demo scans across thousands of users
+function createLruCache<V>(maxSize: number) {
+  const map = new Map<string, V>();
+  return {
+    get(key: string): V | undefined {
+      const value = map.get(key);
+      if (value === undefined) return undefined;
+      map.delete(key);
+      map.set(key, value);
+      return value;
+    },
+    set(key: string, value: V): void {
+      if (map.has(key)) map.delete(key);
+      else if (map.size >= maxSize) {
+        const oldest = map.keys().next().value;
+        if (oldest !== undefined) map.delete(oldest);
+      }
+      map.set(key, value);
+    },
+  };
+}
+
+const urlMlCache = createLruCache<ReturnType<typeof mlEngine.analyzeUrl>>(2000);
+const demoScanCache = createLruCache<Record<string, unknown>>(500);
+
+function analyzeUrlCached(normalizedUrl: string): ReturnType<typeof mlEngine.analyzeUrl> {
+  const hit = urlMlCache.get(normalizedUrl);
+  if (hit) return hit;
+  const computed = mlEngine.analyzeUrl(normalizedUrl);
+  urlMlCache.set(normalizedUrl, computed);
+  return computed;
+}
 
 // Global DSA structures updated in real time as scans execute
 const requestQueue = new AnalysisRequestQueue();
@@ -59,7 +265,7 @@ const threatGraph = new ThreatIndicatorGraph();
 
 function initializeThreatGraphFromDb(): void {
   const rows = db
-    .prepare('SELECT indicator, category, weight FROM threat_indicators ORDER BY occurrences DESC')
+    .prepare('SELECT indicator, category, weight FROM threat_indicators ORDER BY occurrences DESC LIMIT 200')
     .all() as Array<{ indicator: string; category: string; weight: number }>;
 
   for (const row of rows) {
@@ -89,26 +295,18 @@ function initializeThreatGraphFromDb(): void {
 initializeThreatGraphFromDb();
 
 function updateDsaForIndicators(indicators: string[]): void {
-  for (let i = 0; i < indicators.length; i++) {
+  const len = Math.min(indicators.length, 16);
+  for (let i = 0; i < len; i++) {
     const ind = indicators[i];
-    recordThreatIndicatorHit(ind, 'ml_signal', 'high', 0.85, 'Detected Pattern');
-    for (let j = i + 1; j < indicators.length; j++) {
+    bufferThreatIndicatorHit(ind, 'ml_signal', 'high', 0.85, 'Detected Pattern');
+    for (let j = i + 1; j < len; j++) {
       threatGraph.addCoOccurrence(ind, indicators[j]);
     }
   }
 }
 
 function mapHistoryRows(userId: number, limit = 100): HistoryRecord[] {
-  const rows = db
-    .prepare(`
-      SELECT id, module_type, reference_id, target_summary, department, classification,
-             risk_score, confidence, top_features_json, created_at
-      FROM analysis_history
-      WHERE user_id = ?
-      ORDER BY datetime(created_at) DESC, id DESC
-      LIMIT ?
-    `)
-    .all(userId, limit) as Array<{
+  const rows = stmtSelectHistoryByUser.all(userId, limit) as Array<{
     id: number;
     module_type: ScannerModuleType;
     reference_id: number;
@@ -149,11 +347,12 @@ const batchScanLimiter = createRateLimiter(200, 60_000);
 
 // PUBLIC STATUS & DEMO PREVIEW
 app.get('/api/health', (_req, res) => {
-  const userCount = (db.prepare('SELECT COUNT(*) AS count FROM users').get() as { count: number }).count;
-  res.json({ status: 'ok', hasUsers: userCount > 0 });
+  const hasUsers = Boolean(stmtHasAnyUser.get());
+  res.json({ status: 'ok', hasUsers });
 });
 
 app.get('/api/public/model-benchmarks', (_req, res) => {
+  res.setHeader('Cache-Control', 'public, max-age=300');
   res.json({
     models: mlEngine.evaluationMetrics,
     complexities: DSA_COMPLEXITIES,
@@ -167,24 +366,35 @@ app.post('/api/public/demo-scan', scanLimiter, (req, res) => {
     return;
   }
 
+  const cacheKey = `${mode === 'url' ? 'u' : 'e'}:${input.trim()}`;
+  const cached = demoScanCache.get(cacheKey);
+  if (cached) {
+    res.json(cached);
+    return;
+  }
+
   if (mode === 'url') {
     const parsed = parseAndValidateUrl(input);
     if (!parsed.valid) {
       res.status(400).json({ error: parsed.error });
       return;
     }
-    const result = mlEngine.analyzeUrl(parsed.normalizedUrl);
-    res.json({ mode: 'url', explanation: result.explanation, meta: result.meta });
+    const result = analyzeUrlCached(parsed.normalizedUrl);
+    const payload = { mode: 'url', explanation: result.explanation, meta: result.meta };
+    demoScanCache.set(cacheKey, payload);
+    res.json(payload);
     return;
   }
 
   const parsedEmail = parseEmailTextFields(input);
   const result = mlEngine.analyzeEmail(parsedEmail.subject, parsedEmail.sender, parsedEmail.body);
-  res.json({ mode: 'email', explanation: result.explanation });
+  const payload = { mode: 'email', explanation: result.explanation };
+  demoScanCache.set(cacheKey, payload);
+  res.json(payload);
 });
 
 // AUTH ROUTES
-app.post('/api/auth/register', authLimiter, (req, res) => {
+app.post('/api/auth/register', authLimiter, asyncHandler(async (req, res) => {
   const { email, fullName, organization, password } = req.body as {
     email?: string;
     fullName?: string;
@@ -207,53 +417,39 @@ app.post('/api/auth/register', authLimiter, (req, res) => {
     return;
   }
 
-  const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(normalizedEmail);
+  const existing = stmtSelectUserIdByEmail.get(normalizedEmail);
   if (existing) {
     res.status(409).json({ error: 'An account with this email already exists.' });
     return;
   }
 
-  const { hash, salt } = hashPassword(password);
+  const { hash, salt } = await hashPasswordAsync(password);
   const safeName = fullName.trim().slice(0, 80);
   const safeOrg = (organization || 'University InfoSec Lab').trim().slice(0, 100);
 
-  const info = db
-    .prepare(`
-      INSERT INTO users (email, full_name, role, organization, password_hash, salt)
-      VALUES (?, ?, 'Security Analyst', ?, ?, ?)
-    `)
-    .run(normalizedEmail, safeName, safeOrg, hash, salt);
+  let userId: number;
+  try {
+    const info = stmtInsertUser.run(normalizedEmail, safeName, safeOrg, hash, salt);
+    userId = Number(info.lastInsertRowid);
+  } catch {
+    res.status(409).json({ error: 'An account with this email already exists.' });
+    return;
+  }
 
-  const userId = Number(info.lastInsertRowid);
   seedInitialWorkspaceForUser(userId);
 
   const token = createAuthToken(userId, normalizedEmail);
-  const userRow = db
-    .prepare('SELECT id, email, full_name, role, organization, created_at FROM users WHERE id = ?')
-    .get(userId) as {
-    id: number;
-    email: string;
-    full_name: string;
-    role: string;
-    organization: string;
-    created_at: string;
-  };
+  const user = getCachedUserById(userId);
+  if (!user) {
+    res.status(500).json({ error: 'Failed to load newly created user profile.' });
+    return;
+  }
 
   setSessionCookie(res, token);
-  res.status(201).json({
-    token,
-    user: {
-      id: userRow.id,
-      email: userRow.email,
-      fullName: userRow.full_name,
-      role: userRow.role,
-      organization: userRow.organization,
-      createdAt: userRow.created_at,
-    },
-  });
-});
+  res.status(201).json({ token, user });
+}));
 
-app.post('/api/auth/login', authLimiter, (req, res) => {
+app.post('/api/auth/login', authLimiter, asyncHandler(async (req, res) => {
   const { email, password } = req.body as { email?: string; password?: string };
   if (!email || !password) {
     res.status(400).json({ error: 'Email and password are required.' });
@@ -261,9 +457,7 @@ app.post('/api/auth/login', authLimiter, (req, res) => {
   }
 
   const normalizedEmail = email.trim().toLowerCase();
-  const row = db
-    .prepare('SELECT id, email, full_name, role, organization, password_hash, salt, created_at FROM users WHERE email = ?')
-    .get(normalizedEmail) as
+  const row = stmtSelectUserByEmail.get(normalizedEmail) as
     | {
         id: number;
         email: string;
@@ -276,25 +470,25 @@ app.post('/api/auth/login', authLimiter, (req, res) => {
       }
     | undefined;
 
-  if (!row || !verifyPassword(password, row.password_hash, row.salt)) {
+  if (!row || !(await verifyPasswordAsync(password, row.password_hash, row.salt))) {
     res.status(401).json({ error: 'Invalid email or password.' });
     return;
   }
 
+  const user = {
+    id: row.id,
+    email: row.email,
+    fullName: row.full_name,
+    role: row.role,
+    organization: row.organization,
+    createdAt: row.created_at,
+  };
+  setCachedUserProfile(user);
+
   const token = createAuthToken(row.id, row.email);
   setSessionCookie(res, token);
-  res.json({
-    token,
-    user: {
-      id: row.id,
-      email: row.email,
-      fullName: row.full_name,
-      role: row.role,
-      organization: row.organization,
-      createdAt: row.created_at,
-    },
-  });
-});
+  res.json({ token, user });
+}));
 
 app.get('/api/auth/session', (req, res) => {
   const extracted = extractAuthToken(req);
@@ -310,39 +504,16 @@ app.get('/api/auth/session', (req, res) => {
     return;
   }
 
-  const row = db
-    .prepare('SELECT id, email, full_name, role, organization, created_at FROM users WHERE id = ?')
-    .get(payload.uid) as
-    | {
-        id: number;
-        email: string;
-        full_name: string;
-        role: string;
-        organization: string;
-        created_at: string;
-      }
-    | undefined;
-
-  if (!row) {
+  const user = getCachedUserById(payload.uid);
+  if (!user) {
     clearSessionCookie(res);
     res.json({ authenticated: false, token: null, user: null });
     return;
   }
 
-  const refreshedToken = createAuthToken(row.id, row.email);
+  const refreshedToken = createAuthToken(user.id, user.email);
   setSessionCookie(res, refreshedToken);
-  res.json({
-    authenticated: true,
-    token: refreshedToken,
-    user: {
-      id: row.id,
-      email: row.email,
-      fullName: row.full_name,
-      role: row.role,
-      organization: row.organization,
-      createdAt: row.created_at,
-    },
-  });
+  res.json({ authenticated: true, token: refreshedToken, user });
 });
 
 app.post('/api/auth/logout', (req, res) => {
@@ -369,32 +540,15 @@ app.patch('/api/auth/profile', requireAuth, (req: AuthenticatedRequest, res) => 
     res.status(400).json({ error: 'Full name must be at least 2 characters.' });
     return;
   }
-  db.prepare('UPDATE users SET full_name = ?, organization = ?, role = ? WHERE id = ?').run(
+  stmtUpdateUserProfile.run(
     fullName.trim().slice(0, 80),
     (organization || 'University InfoSec Lab').trim().slice(0, 100),
     (role || 'Security Analyst').trim().slice(0, 60),
     req.user!.id
   );
-  const updated = db
-    .prepare('SELECT id, email, full_name, role, organization, created_at FROM users WHERE id = ?')
-    .get(req.user!.id) as {
-    id: number;
-    email: string;
-    full_name: string;
-    role: string;
-    organization: string;
-    created_at: string;
-  };
-  res.json({
-    user: {
-      id: updated.id,
-      email: updated.email,
-      fullName: updated.full_name,
-      role: updated.role,
-      organization: updated.organization,
-      createdAt: updated.created_at,
-    },
-  });
+  invalidateCachedUserProfile(req.user!.id);
+  const updated = getCachedUserById(req.user!.id);
+  res.json({ user: updated });
 });
 
 // DASHBOARD OVERVIEW
@@ -697,15 +851,11 @@ function executeAndPersistEmailAnalysis(
   const ml = mlEngine.analyzeEmail(parsed.subject, parsed.sender, parsed.body, parsed.replyTo);
   updateDsaForIndicators(ml.explanation.indicatorsTriggered);
 
-  const info = db
-    .prepare(`
-      INSERT INTO email_analyses (
-        user_id, subject, sender, body_preview, extracted_links_json,
-        urgency_signals_json, impersonation_signals_json, classification,
-        confidence, risk_score, explanation_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `)
-    .run(
+  const targetSummary = `${parsed.subject.slice(0, 64)} (${parsed.sender.slice(0, 40)})`;
+  const department = inferTargetDepartment(`${parsed.subject} ${parsed.sender} ${parsed.body}`);
+
+  const refId = runInTransaction(() => {
+    const info = stmtInsertEmailAnalysis.run(
       userId,
       parsed.subject.slice(0, 180),
       parsed.sender.slice(0, 140),
@@ -718,26 +868,20 @@ function executeAndPersistEmailAnalysis(
       ml.explanation.riskScore,
       JSON.stringify(ml.explanation)
     );
-
-  const refId = Number(info.lastInsertRowid);
-  const targetSummary = `${parsed.subject.slice(0, 64)} (${parsed.sender.slice(0, 40)})`;
-  const department = inferTargetDepartment(`${parsed.subject} ${parsed.sender} ${parsed.body}`);
-
-  db.prepare(`
-    INSERT INTO analysis_history (
-      user_id, module_type, reference_id, target_summary, department, classification,
-      risk_score, confidence, top_features_json
-    ) VALUES (?, 'email', ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    userId,
-    refId,
-    targetSummary,
-    department,
-    ml.explanation.classification,
-    ml.explanation.riskScore,
-    ml.explanation.confidence,
-    JSON.stringify(ml.explanation.topFeatures)
-  );
+    const id = Number(info.lastInsertRowid);
+    stmtInsertHistoryRow.run(
+      userId,
+      'email',
+      id,
+      targetSummary,
+      department,
+      ml.explanation.classification,
+      ml.explanation.riskScore,
+      ml.explanation.confidence,
+      JSON.stringify(ml.explanation.topFeatures)
+    );
+    return id;
+  });
 
   const durationMs = Number((performance.now() - start).toFixed(2));
   requestQueue.enqueue({
@@ -811,38 +955,37 @@ app.post('/api/analyze/email/batch', requireAuth, batchScanLimiter, (req: Authen
   const results: Array<{ index: number; result: EmailAnalysisResult }> = [];
   const errors: Array<{ index: number; error: string }> = [];
 
-  db.exec('BEGIN IMMEDIATE');
   try {
-    for (let i = 0; i < items.length; i++) {
-      const item = items[i];
-      if (!item || typeof item !== 'object') {
-        errors.push({ index: i, error: 'Invalid sample payload.' });
-        continue;
-      }
-      const rawContent = typeof item.content === 'string' ? item.content : '';
-      const subjectStr = typeof item.subject === 'string' ? item.subject : '';
-      if (rawContent.trim().length < 6 && subjectStr.trim().length < 6) {
-        errors.push({ index: i, error: 'Email body or subject is too short (minimum 6 characters).' });
-        continue;
-      }
-      if (rawContent.length > 120_000) {
-        errors.push({ index: i, error: 'Email sample exceeds the 120 KB per-sample batch limit.' });
-        continue;
-      }
+    runInTransaction(() => {
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        if (!item || typeof item !== 'object') {
+          errors.push({ index: i, error: 'Invalid sample payload.' });
+          continue;
+        }
+        const rawContent = typeof item.content === 'string' ? item.content : '';
+        const subjectStr = typeof item.subject === 'string' ? item.subject : '';
+        if (rawContent.trim().length < 6 && subjectStr.trim().length < 6) {
+          errors.push({ index: i, error: 'Email body or subject is too short (minimum 6 characters).' });
+          continue;
+        }
+        if (rawContent.length > 120_000) {
+          errors.push({ index: i, error: 'Email sample exceeds the 120 KB per-sample batch limit.' });
+          continue;
+        }
 
-      const effectiveContent = rawContent.trim().length >= 6 ? rawContent : subjectStr;
-      const result = executeAndPersistEmailAnalysis(
-        req.user!.id,
-        effectiveContent,
-        item.subject,
-        item.sender,
-        item.replyTo
-      );
-      results.push({ index: i, result });
-    }
-    db.exec('COMMIT');
+        const effectiveContent = rawContent.trim().length >= 6 ? rawContent : subjectStr;
+        const result = executeAndPersistEmailAnalysis(
+          req.user!.id,
+          effectiveContent,
+          item.subject,
+          item.sender,
+          item.replyTo
+        );
+        results.push({ index: i, result });
+      }
+    });
   } catch (err) {
-    db.exec('ROLLBACK');
     res.status(500).json({
       error: err instanceof Error ? err.message : 'Batch email analysis transaction failed.',
     });
@@ -867,18 +1010,12 @@ app.post('/api/analyze/url', requireAuth, scanLimiter, (req: AuthenticatedReques
     return;
   }
 
-  const ml = mlEngine.analyzeUrl(parsed.normalizedUrl);
+  const ml = analyzeUrlCached(parsed.normalizedUrl);
   updateDsaForIndicators(ml.explanation.indicatorsTriggered);
 
-  const info = db
-    .prepare(`
-      INSERT INTO url_analyses (
-        user_id, url, protocol, domain, subdomain, path, has_ip, url_length,
-        subdomain_count, suspicious_chars_count, entropy, keywords_json,
-        classification, confidence, risk_score, explanation_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `)
-    .run(
+  const urlDepartment = inferTargetDepartment(parsed.normalizedUrl);
+  const refId = runInTransaction(() => {
+    const info = stmtInsertUrlAnalysis.run(
       req.user!.id,
       parsed.normalizedUrl,
       ml.meta.protocol,
@@ -896,24 +1033,20 @@ app.post('/api/analyze/url', requireAuth, scanLimiter, (req: AuthenticatedReques
       ml.explanation.riskScore,
       JSON.stringify(ml.explanation)
     );
-
-  const refId = Number(info.lastInsertRowid);
-  const urlDepartment = inferTargetDepartment(parsed.normalizedUrl);
-  db.prepare(`
-    INSERT INTO analysis_history (
-      user_id, module_type, reference_id, target_summary, department, classification,
-      risk_score, confidence, top_features_json
-    ) VALUES (?, 'url', ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    req.user!.id,
-    refId,
-    parsed.normalizedUrl.slice(0, 140),
-    urlDepartment,
-    ml.explanation.classification,
-    ml.explanation.riskScore,
-    ml.explanation.confidence,
-    JSON.stringify(ml.explanation.topFeatures)
-  );
+    const id = Number(info.lastInsertRowid);
+    stmtInsertHistoryRow.run(
+      req.user!.id,
+      'url',
+      id,
+      parsed.normalizedUrl.slice(0, 140),
+      urlDepartment,
+      ml.explanation.classification,
+      ml.explanation.riskScore,
+      ml.explanation.confidence,
+      JSON.stringify(ml.explanation.topFeatures)
+    );
+    return id;
+  });
 
   requestQueue.enqueue({
     jobId: `UR-${refId}`,
@@ -970,127 +1103,111 @@ app.post('/api/analyze/url/batch', requireAuth, batchScanLimiter, (req: Authenti
   let safeCount = 0;
   let riskSum = 0;
 
-  const insertUrlStmt = db.prepare(`
-    INSERT INTO url_analyses (
-      user_id, url, protocol, domain, subdomain, path, has_ip, url_length,
-      subdomain_count, suspicious_chars_count, entropy, keywords_json,
-      classification, confidence, risk_score, explanation_json
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-
-  const insertHistoryStmt = db.prepare(`
-    INSERT INTO analysis_history (
-      user_id, module_type, reference_id, target_summary, department, classification,
-      risk_score, confidence, top_features_json
-    ) VALUES (?, 'url', ?, ?, ?, ?, ?, ?, ?)
-  `);
-
-  db.exec('BEGIN IMMEDIATE');
   try {
-    normalizedInputs.forEach((rawInput, index) => {
-      const createdAt = new Date().toISOString();
-      const parsed = parseAndValidateUrl(rawInput);
+    runInTransaction(() => {
+      normalizedInputs.forEach((rawInput, index) => {
+        const createdAt = new Date().toISOString();
+        const parsed = parseAndValidateUrl(rawInput);
 
-      if (!parsed.valid) {
-        invalidCount++;
+        if (!parsed.valid) {
+          invalidCount++;
+          rows.push({
+            index,
+            input: rawInput,
+            normalizedUrl: rawInput,
+            valid: false,
+            error: parsed.error || 'Malformed URL or domain.',
+            domain: '—',
+            subdomain: '',
+            protocol: '—',
+            hasIpAddress: false,
+            urlLength: rawInput.length,
+            subdomainCount: 0,
+            suspiciousCharsCount: 0,
+            entropy: 0,
+            suspiciousTld: false,
+            hasPunycode: false,
+            brandImpersonation: null,
+            keywordsDetected: [],
+            signaturesMatched: ['Malformed Syntax'],
+            riskScore: 0,
+            confidence: 0,
+            classification: 'Likely Safe',
+            createdAt,
+          });
+          return;
+        }
+
+        const ml = analyzeUrlCached(parsed.normalizedUrl);
+        updateDsaForIndicators(ml.explanation.indicatorsTriggered);
+
+        const info = stmtInsertUrlAnalysis.run(
+          req.user!.id,
+          parsed.normalizedUrl,
+          ml.meta.protocol,
+          ml.meta.domain,
+          ml.meta.subdomain,
+          ml.meta.path,
+          ml.meta.hasIpAddress ? 1 : 0,
+          ml.meta.urlLength,
+          ml.meta.subdomainCount,
+          ml.meta.suspiciousCharsCount,
+          ml.meta.entropy,
+          JSON.stringify(ml.meta.keywordsDetected),
+          ml.explanation.classification,
+          ml.explanation.confidence,
+          ml.explanation.riskScore,
+          JSON.stringify(ml.explanation)
+        );
+
+        const refId = Number(info.lastInsertRowid);
+        const urlDepartment = inferTargetDepartment(parsed.normalizedUrl);
+        stmtInsertHistoryRow.run(
+          req.user!.id,
+          'url',
+          refId,
+          parsed.normalizedUrl.slice(0, 140),
+          urlDepartment,
+          ml.explanation.classification,
+          ml.explanation.riskScore,
+          ml.explanation.confidence,
+          JSON.stringify(ml.explanation.topFeatures)
+        );
+
+        validCount++;
+        riskSum += ml.explanation.riskScore;
+        if (ml.explanation.classification === 'Likely Phishing') phishingCount++;
+        else if (ml.explanation.classification === 'Suspicious') suspiciousCount++;
+        else safeCount++;
+
         rows.push({
           index,
           input: rawInput,
-          normalizedUrl: rawInput,
-          valid: false,
-          error: parsed.error || 'Malformed URL or domain.',
-          domain: '—',
-          subdomain: '',
-          protocol: '—',
-          hasIpAddress: false,
-          urlLength: rawInput.length,
-          subdomainCount: 0,
-          suspiciousCharsCount: 0,
-          entropy: 0,
-          suspiciousTld: false,
-          hasPunycode: false,
-          brandImpersonation: null,
-          keywordsDetected: [],
-          signaturesMatched: ['Malformed Syntax'],
-          riskScore: 0,
-          confidence: 0,
-          classification: 'Likely Safe',
+          normalizedUrl: parsed.normalizedUrl,
+          valid: true,
+          domain: ml.meta.domain,
+          subdomain: ml.meta.subdomain,
+          protocol: ml.meta.protocol,
+          hasIpAddress: ml.meta.hasIpAddress,
+          urlLength: ml.meta.urlLength,
+          subdomainCount: ml.meta.subdomainCount,
+          suspiciousCharsCount: ml.meta.suspiciousCharsCount,
+          entropy: ml.meta.entropy,
+          suspiciousTld: ml.meta.suspiciousTld,
+          hasPunycode: ml.meta.hasPunycode,
+          brandImpersonation: ml.meta.brandImpersonation,
+          keywordsDetected: ml.meta.keywordsDetected,
+          signaturesMatched: ml.meta.signaturesMatched,
+          riskScore: ml.explanation.riskScore,
+          confidence: ml.explanation.confidence,
+          classification: ml.explanation.classification,
+          explanation: ml.explanation,
+          resultId: refId,
           createdAt,
         });
-        return;
-      }
-
-      const ml = mlEngine.analyzeUrl(parsed.normalizedUrl);
-      updateDsaForIndicators(ml.explanation.indicatorsTriggered);
-
-      const info = insertUrlStmt.run(
-        req.user!.id,
-        parsed.normalizedUrl,
-        ml.meta.protocol,
-        ml.meta.domain,
-        ml.meta.subdomain,
-        ml.meta.path,
-        ml.meta.hasIpAddress ? 1 : 0,
-        ml.meta.urlLength,
-        ml.meta.subdomainCount,
-        ml.meta.suspiciousCharsCount,
-        ml.meta.entropy,
-        JSON.stringify(ml.meta.keywordsDetected),
-        ml.explanation.classification,
-        ml.explanation.confidence,
-        ml.explanation.riskScore,
-        JSON.stringify(ml.explanation)
-      );
-
-      const refId = Number(info.lastInsertRowid);
-      const urlDepartment = inferTargetDepartment(parsed.normalizedUrl);
-      insertHistoryStmt.run(
-        req.user!.id,
-        refId,
-        parsed.normalizedUrl.slice(0, 140),
-        urlDepartment,
-        ml.explanation.classification,
-        ml.explanation.riskScore,
-        ml.explanation.confidence,
-        JSON.stringify(ml.explanation.topFeatures)
-      );
-
-      validCount++;
-      riskSum += ml.explanation.riskScore;
-      if (ml.explanation.classification === 'Likely Phishing') phishingCount++;
-      else if (ml.explanation.classification === 'Suspicious') suspiciousCount++;
-      else safeCount++;
-
-      rows.push({
-        index,
-        input: rawInput,
-        normalizedUrl: parsed.normalizedUrl,
-        valid: true,
-        domain: ml.meta.domain,
-        subdomain: ml.meta.subdomain,
-        protocol: ml.meta.protocol,
-        hasIpAddress: ml.meta.hasIpAddress,
-        urlLength: ml.meta.urlLength,
-        subdomainCount: ml.meta.subdomainCount,
-        suspiciousCharsCount: ml.meta.suspiciousCharsCount,
-        entropy: ml.meta.entropy,
-        suspiciousTld: ml.meta.suspiciousTld,
-        hasPunycode: ml.meta.hasPunycode,
-        brandImpersonation: ml.meta.brandImpersonation,
-        keywordsDetected: ml.meta.keywordsDetected,
-        signaturesMatched: ml.meta.signaturesMatched,
-        riskScore: ml.explanation.riskScore,
-        confidence: ml.explanation.confidence,
-        classification: ml.explanation.classification,
-        explanation: ml.explanation,
-        resultId: refId,
-        createdAt,
       });
     });
-
-    db.exec('COMMIT');
   } catch (err) {
-    db.exec('ROLLBACK');
     res.status(500).json({
       error: err instanceof Error ? err.message : 'Bulk URL scan failed.',
     });
@@ -1122,7 +1239,7 @@ app.post('/api/analyze/url/batch', requireAuth, batchScanLimiter, (req: Authenti
 });
 
 // MODULE 3: FAKE WEBSITE DETECTION
-app.post('/api/analyze/website', requireAuth, scanLimiter, async (req: AuthenticatedRequest, res) => {
+app.post('/api/analyze/website', requireAuth, scanLimiter, asyncHandler(async (req: AuthenticatedRequest, res) => {
   const start = performance.now();
   const { url } = req.body as { url?: string };
   if (!url || typeof url !== 'string') {
@@ -1139,15 +1256,9 @@ app.post('/api/analyze/website', requireAuth, scanLimiter, async (req: Authentic
   const assessment = await mlEngine.assessWebsite(parsed.normalizedUrl);
   updateDsaForIndicators(assessment.explanation.indicatorsTriggered);
 
-  const info = db
-    .prepare(`
-      INSERT INTO website_assessments (
-        user_id, url, domain, https_enabled, tls_summary_json,
-        domain_patterns_json, risk_indicators_json, classification,
-        confidence, risk_score, explanation_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `)
-    .run(
+  const websiteDepartment = inferTargetDepartment(`${assessment.domain} ${assessment.url}`);
+  const refId = runInTransaction(() => {
+    const info = stmtInsertWebsiteAssessment.run(
       req.user!.id,
       assessment.url,
       assessment.domain,
@@ -1160,24 +1271,20 @@ app.post('/api/analyze/website', requireAuth, scanLimiter, async (req: Authentic
       assessment.explanation.riskScore,
       JSON.stringify(assessment.explanation)
     );
-
-  const refId = Number(info.lastInsertRowid);
-  const websiteDepartment = inferTargetDepartment(`${assessment.domain} ${assessment.url}`);
-  db.prepare(`
-    INSERT INTO analysis_history (
-      user_id, module_type, reference_id, target_summary, department, classification,
-      risk_score, confidence, top_features_json
-    ) VALUES (?, 'website', ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    req.user!.id,
-    refId,
-    assessment.domain,
-    websiteDepartment,
-    assessment.explanation.classification,
-    assessment.explanation.riskScore,
-    assessment.explanation.confidence,
-    JSON.stringify(assessment.explanation.topFeatures)
-  );
+    const id = Number(info.lastInsertRowid);
+    stmtInsertHistoryRow.run(
+      req.user!.id,
+      'website',
+      id,
+      assessment.domain,
+      websiteDepartment,
+      assessment.explanation.classification,
+      assessment.explanation.riskScore,
+      assessment.explanation.confidence,
+      JSON.stringify(assessment.explanation.topFeatures)
+    );
+    return id;
+  });
 
   requestQueue.enqueue({
     jobId: `WB-${refId}`,
@@ -1192,7 +1299,7 @@ app.post('/api/analyze/website', requireAuth, scanLimiter, async (req: Authentic
     ...assessment,
     createdAt: new Date().toISOString(),
   });
-});
+}));
 
 // MODULE 4: FRAUDULENT MESSAGE DETECTION
 app.post('/api/analyze/message', requireAuth, scanLimiter, (req: AuthenticatedRequest, res) => {
@@ -1215,15 +1322,9 @@ app.post('/api/analyze/message', requireAuth, scanLimiter, (req: AuthenticatedRe
   const ml = mlEngine.analyzeMessage(safeChannel, message.trim());
   updateDsaForIndicators(ml.explanation.indicatorsTriggered);
 
-  const info = db
-    .prepare(`
-      INSERT INTO message_analyses (
-        user_id, channel, message_preview, impersonation_flags_json,
-        payment_flags_json, urgency_flags_json, offer_flags_json,
-        classification, confidence, risk_score, explanation_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `)
-    .run(
+  const messageDepartment = inferTargetDepartment(message);
+  const refId = runInTransaction(() => {
+    const info = stmtInsertMessageAnalysis.run(
       req.user!.id,
       safeChannel,
       message.trim().slice(0, 300),
@@ -1236,24 +1337,20 @@ app.post('/api/analyze/message', requireAuth, scanLimiter, (req: AuthenticatedRe
       ml.explanation.riskScore,
       JSON.stringify(ml.explanation)
     );
-
-  const refId = Number(info.lastInsertRowid);
-  const messageDepartment = inferTargetDepartment(message);
-  db.prepare(`
-    INSERT INTO analysis_history (
-      user_id, module_type, reference_id, target_summary, department, classification,
-      risk_score, confidence, top_features_json
-    ) VALUES (?, 'message', ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    req.user!.id,
-    refId,
-    `[${safeChannel}] ${message.trim().slice(0, 72)}`,
-    messageDepartment,
-    ml.explanation.classification,
-    ml.explanation.riskScore,
-    ml.explanation.confidence,
-    JSON.stringify(ml.explanation.topFeatures)
-  );
+    const id = Number(info.lastInsertRowid);
+    stmtInsertHistoryRow.run(
+      req.user!.id,
+      'message',
+      id,
+      `[${safeChannel}] ${message.trim().slice(0, 72)}`,
+      messageDepartment,
+      ml.explanation.classification,
+      ml.explanation.riskScore,
+      ml.explanation.confidence,
+      JSON.stringify(ml.explanation.topFeatures)
+    );
+    return id;
+  });
 
   requestQueue.enqueue({
     jobId: `MG-${refId}`,
@@ -1307,14 +1404,12 @@ app.get('/api/history', requireAuth, (req: AuthenticatedRequest, res) => {
 
 app.get('/api/history/:id/detail', requireAuth, (req: AuthenticatedRequest, res) => {
   const historyId = Number(req.params.id);
-  if (!Number.isInteger(historyId)) {
+  if (!Number.isInteger(historyId) || historyId <= 0) {
     res.status(400).json({ error: 'Invalid record ID.' });
     return;
   }
 
-  const row = db
-    .prepare('SELECT id, module_type, reference_id, target_summary, classification, risk_score, confidence, created_at FROM analysis_history WHERE id = ? AND user_id = ?')
-    .get(historyId, req.user!.id) as
+  const row = stmtSelectHistoryById.get(historyId, req.user!.id) as
     | {
         id: number;
         module_type: ScannerModuleType;
@@ -1336,9 +1431,7 @@ app.get('/api/history/:id/detail', requireAuth, (req: AuthenticatedRequest, res)
   let metadata: Record<string, unknown> = {};
 
   if (row.module_type === 'email') {
-    const detail = db
-      .prepare('SELECT subject, sender, body_preview, extracted_links_json, urgency_signals_json, impersonation_signals_json, explanation_json FROM email_analyses WHERE id = ? AND user_id = ?')
-      .get(row.reference_id, req.user!.id) as Record<string, string> | undefined;
+    const detail = stmtSelectEmailDetail.get(row.reference_id, req.user!.id) as Record<string, string> | undefined;
     if (detail) {
       explanation = safeJsonParse<ExplainableReport | null>(detail.explanation_json, null);
       metadata = {
@@ -1351,9 +1444,7 @@ app.get('/api/history/:id/detail', requireAuth, (req: AuthenticatedRequest, res)
       };
     }
   } else if (row.module_type === 'url') {
-    const detail = db
-      .prepare('SELECT url, protocol, domain, subdomain, path, has_ip, url_length, entropy, keywords_json, explanation_json FROM url_analyses WHERE id = ? AND user_id = ?')
-      .get(row.reference_id, req.user!.id) as Record<string, unknown> | undefined;
+    const detail = stmtSelectUrlDetail.get(row.reference_id, req.user!.id) as Record<string, unknown> | undefined;
     if (detail) {
       explanation = safeJsonParse<ExplainableReport | null>(String(detail.explanation_json), null);
       metadata = {
@@ -1369,9 +1460,7 @@ app.get('/api/history/:id/detail', requireAuth, (req: AuthenticatedRequest, res)
       };
     }
   } else if (row.module_type === 'website') {
-    const detail = db
-      .prepare('SELECT url, domain, https_enabled, tls_summary_json, domain_patterns_json, risk_indicators_json, explanation_json FROM website_assessments WHERE id = ? AND user_id = ?')
-      .get(row.reference_id, req.user!.id) as Record<string, unknown> | undefined;
+    const detail = stmtSelectWebsiteDetail.get(row.reference_id, req.user!.id) as Record<string, unknown> | undefined;
     if (detail) {
       explanation = safeJsonParse<ExplainableReport | null>(String(detail.explanation_json), null);
       metadata = {
@@ -1384,9 +1473,7 @@ app.get('/api/history/:id/detail', requireAuth, (req: AuthenticatedRequest, res)
       };
     }
   } else if (row.module_type === 'message') {
-    const detail = db
-      .prepare('SELECT channel, message_preview, impersonation_flags_json, payment_flags_json, urgency_flags_json, offer_flags_json, explanation_json FROM message_analyses WHERE id = ? AND user_id = ?')
-      .get(row.reference_id, req.user!.id) as Record<string, string> | undefined;
+    const detail = stmtSelectMessageDetail.get(row.reference_id, req.user!.id) as Record<string, string> | undefined;
     if (detail) {
       explanation = safeJsonParse<ExplainableReport | null>(detail.explanation_json, null);
       metadata = {
@@ -1417,14 +1504,12 @@ app.get('/api/history/:id/detail', requireAuth, (req: AuthenticatedRequest, res)
 
 app.delete('/api/history/:id', requireAuth, (req: AuthenticatedRequest, res) => {
   const historyId = Number(req.params.id);
-  if (!Number.isInteger(historyId)) {
+  if (!Number.isInteger(historyId) || historyId <= 0) {
     res.status(400).json({ error: 'Invalid record ID.' });
     return;
   }
 
-  const info = db
-    .prepare('DELETE FROM analysis_history WHERE id = ? AND user_id = ?')
-    .run(historyId, req.user!.id);
+  const info = stmtDeleteHistoryRow.run(historyId, req.user!.id);
 
   if (Number(info.changes) === 0) {
     res.status(404).json({ error: 'History record not found.' });
@@ -1439,14 +1524,19 @@ app.get('/api/intelligence/models', requireAuth, (_req, res) => {
   res.json({ models: mlEngine.evaluationMetrics });
 });
 
-app.get('/api/intelligence/dsa', requireAuth, (req: AuthenticatedRequest, res) => {
-  const indicatorRows = db
-    .prepare(`
-      SELECT id, indicator, indicator_type, severity, weight, category, occurrences, last_seen
-      FROM threat_indicators
-      ORDER BY occurrences DESC, weight DESC
-    `)
-    .all() as Array<{
+let cachedIndicatorsSnapshot: {
+  size: number;
+  loadFactor: number;
+  sampleBuckets: ThreatIndicatorEntry[];
+  expiresAt: number;
+} | null = null;
+
+function getThreatIndicatorsSnapshot() {
+  const now = Date.now();
+  if (cachedIndicatorsSnapshot && cachedIndicatorsSnapshot.expiresAt > now) {
+    return cachedIndicatorsSnapshot;
+  }
+  const indicatorRows = stmtSelectThreatIndicators.all() as Array<{
     id: number;
     indicator: string;
     indicator_type: string;
@@ -1459,7 +1549,7 @@ app.get('/api/intelligence/dsa', requireAuth, (req: AuthenticatedRequest, res) =
 
   const hashMap = new ThreatIndicatorHashMap();
   for (const row of indicatorRows) {
-    const entry: ThreatIndicatorEntry = {
+    hashMap.upsert({
       id: row.id,
       indicator: row.indicator,
       indicatorType: row.indicator_type,
@@ -1468,9 +1558,20 @@ app.get('/api/intelligence/dsa', requireAuth, (req: AuthenticatedRequest, res) =
       category: row.category,
       occurrences: row.occurrences,
       lastSeen: row.last_seen,
-    };
-    hashMap.upsert(entry);
+    });
   }
+
+  cachedIndicatorsSnapshot = {
+    size: hashMap.size(),
+    loadFactor: Number((hashMap.size() / 32).toFixed(2)),
+    sampleBuckets: hashMap.entries().slice(0, 12),
+    expiresAt: now + 2000,
+  };
+  return cachedIndicatorsSnapshot;
+}
+
+app.get('/api/intelligence/dsa', requireAuth, (req: AuthenticatedRequest, res) => {
+  const indicatorStats = getThreatIndicatorsSnapshot();
 
   const records = mapHistoryRows(req.user!.id, 100);
   const priorityQueue = new AlertPriorityQueue();
@@ -1492,9 +1593,9 @@ app.get('/api/intelligence/dsa', requireAuth, (req: AuthenticatedRequest, res) =
 
   res.json({
     hashMapStats: {
-      size: hashMap.size(),
-      loadFactor: Number((hashMap.size() / 32).toFixed(2)),
-      sampleBuckets: hashMap.entries().slice(0, 12),
+      size: indicatorStats.size,
+      loadFactor: indicatorStats.loadFactor,
+      sampleBuckets: indicatorStats.sampleBuckets,
     },
     priorityQueueAlerts: priorityQueue.topK(6),
     requestQueueRecent: requestQueue.snapshot().slice(0, 8),
@@ -1523,15 +1624,7 @@ app.get('/api/intelligence/graph-bfs/:nodeId', requireAuth, (req, res) => {
 
 // SECURITY REPORTS
 app.get('/api/reports', requireAuth, (req: AuthenticatedRequest, res) => {
-  const rows = db
-    .prepare(`
-      SELECT id, title, report_type, date_from, date_to, total_scanned,
-             phishing_count, suspicious_count, safe_count, average_risk_score, created_at
-      FROM security_reports
-      WHERE user_id = ?
-      ORDER BY id DESC
-    `)
-    .all(req.user!.id) as Array<Record<string, unknown>>;
+  const rows = stmtSelectReportsByUser.all(req.user!.id) as Array<Record<string, unknown>>;
 
   res.json({
     reports: rows.map((r) => ({
@@ -1578,25 +1671,18 @@ app.post('/api/reports/generate', requireAuth, (req: AuthenticatedRequest, res) 
   const safeTitle = (title || `Threat Summary Report (${from} to ${to})`).trim().slice(0, 120);
   const safeType = (reportType || 'Executive Threat Audit').trim().slice(0, 60);
 
-  const info = db
-    .prepare(`
-      INSERT INTO security_reports (
-        user_id, title, report_type, date_from, date_to, total_scanned,
-        phishing_count, suspicious_count, safe_count, average_risk_score
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `)
-    .run(
-      req.user!.id,
-      safeTitle,
-      safeType,
-      from,
-      to,
-      records.length,
-      phishingCount,
-      suspiciousCount,
-      safeCount,
-      avg
-    );
+  const info = stmtInsertReport.run(
+    req.user!.id,
+    safeTitle,
+    safeType,
+    from,
+    to,
+    records.length,
+    phishingCount,
+    suspiciousCount,
+    safeCount,
+    avg
+  );
 
   res.status(201).json({
     report: {
@@ -1618,9 +1704,7 @@ app.post('/api/reports/generate', requireAuth, (req: AuthenticatedRequest, res) 
 
 // SECURITY AWARENESS PROGRESS
 app.get('/api/awareness/progress', requireAuth, (req: AuthenticatedRequest, res) => {
-  const rows = db
-    .prepare('SELECT lesson_id, completed, quiz_score, quiz_total, updated_at FROM awareness_progress WHERE user_id = ?')
-    .all(req.user!.id) as Array<{
+  const rows = stmtSelectAwarenessByUser.all(req.user!.id) as Array<{
     lesson_id: string;
     completed: number;
     quiz_score: number;
@@ -1652,15 +1736,7 @@ app.post('/api/awareness/progress', requireAuth, (req: AuthenticatedRequest, res
     return;
   }
 
-  db.prepare(`
-    INSERT INTO awareness_progress (user_id, lesson_id, completed, quiz_score, quiz_total, updated_at)
-    VALUES (?, ?, ?, ?, ?, datetime('now'))
-    ON CONFLICT(user_id, lesson_id) DO UPDATE SET
-      completed = excluded.completed,
-      quiz_score = MAX(awareness_progress.quiz_score, excluded.quiz_score),
-      quiz_total = excluded.quiz_total,
-      updated_at = datetime('now')
-  `).run(
+  stmtUpsertAwareness.run(
     req.user!.id,
     lessonId.slice(0, 64),
     completed ? 1 : 0,
@@ -1673,15 +1749,7 @@ app.post('/api/awareness/progress', requireAuth, (req: AuthenticatedRequest, res
 
 // PHISHING SIMULATION & SPEAR-PHISHING TRAINING
 app.get('/api/simulations/stats', requireAuth, (req: AuthenticatedRequest, res) => {
-  const rows = db
-    .prepare(`
-      SELECT id, scenario_id, selected_verdict, is_correct, clues_spotted, clues_total, difficulty, created_at
-      FROM simulation_attempts
-      WHERE user_id = ?
-      ORDER BY id DESC
-      LIMIT 100
-    `)
-    .all(req.user!.id) as Array<{
+  const rows = stmtSelectSimulationsByUser.all(req.user!.id) as Array<{
     id: number;
     scenario_id: string;
     selected_verdict: 'phishing' | 'legitimate';
@@ -1741,23 +1809,41 @@ app.post('/api/simulations/attempt', requireAuth, (req: AuthenticatedRequest, re
     ? (difficulty as 'Beginner' | 'Intermediate' | 'Advanced')
     : 'Intermediate';
 
-  const info = db
-    .prepare(`
-      INSERT INTO simulation_attempts (
-        user_id, scenario_id, selected_verdict, is_correct, clues_spotted, clues_total, difficulty
-      ) VALUES (?, ?, ?, ?, ?, ?, ?)
-    `)
-    .run(
-      req.user!.id,
-      scenarioId.slice(0, 64),
-      safeVerdict,
-      isCorrect ? 1 : 0,
-      Math.max(0, Number(cluesSpotted || 0)),
-      Math.max(0, Number(cluesTotal || 0)),
-      safeDifficulty
-    );
+  const info = stmtInsertSimulation.run(
+    req.user!.id,
+    scenarioId.slice(0, 64),
+    safeVerdict,
+    isCorrect ? 1 : 0,
+    Math.max(0, Number(cluesSpotted || 0)),
+    Math.max(0, Number(cluesTotal || 0)),
+    safeDifficulty
+  );
 
   res.status(201).json({ id: Number(info.lastInsertRowid), saved: true });
+});
+
+// API 404 JSON catch-all so unknown endpoints never return HTML
+app.use('/api', (_req, res) => {
+  res.status(404).json({ error: 'API endpoint not found.' });
+});
+
+// Global Express JSON error middleware (handles malformed JSON, payload limits, and unexpected errors cleanly)
+app.use((err: Error & { status?: number; type?: string }, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  if (res.headersSent) return;
+  if (err?.type === 'entity.parse.failed') {
+    res.status(400).json({ error: 'Invalid JSON request body.' });
+    return;
+  }
+  if (err?.type === 'entity.too.large' || err?.status === 413) {
+    res.status(413).json({ error: 'Request payload exceeds the 1 MB limit.' });
+    return;
+  }
+  const status = typeof err?.status === 'number' && err.status >= 400 && err.status < 600 ? err.status : 500;
+  res.status(status).json({ error: status >= 500 ? 'Internal server error. Please try again.' : err.message });
+});
+
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled promise rejection guarded:', reason instanceof Error ? reason.message : reason);
 });
 
 // VITE MIDDLEWARE OR PRODUCTION STATIC SERVING
@@ -1795,6 +1881,19 @@ async function startServer() {
       });
     }
   }
+
+  // Recycle HTTP keep-alive & prevent slowloris socket exhaustion under high concurrency
+  httpServer.keepAliveTimeout = 65_000;
+  httpServer.headersTimeout = 66_000;
+  httpServer.requestTimeout = 30_000;
+  httpServer.maxRequestsPerSocket = 1000;
+
+  const flushAndExit = () => {
+    flushThreatIndicatorHits();
+    httpServer.close(() => process.exit(0));
+  };
+  process.once('SIGTERM', flushAndExit);
+  process.once('SIGINT', flushAndExit);
 
   const PORT = 3000;
   httpServer.listen(PORT, '0.0.0.0', () => {

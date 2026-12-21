@@ -15,12 +15,39 @@ const DB_PATH = path.join(DATA_DIR, 'phishnet.db');
 
 export const db = new DatabaseSync(DB_PATH);
 
+// High-concurrency SQLite tuning: WAL + memory-mapped reads + 64MB page cache + relaxed checkpoint spikes
 db.exec('PRAGMA journal_mode = WAL;');
 db.exec('PRAGMA synchronous = NORMAL;');
-db.exec('PRAGMA busy_timeout = 5000;');
-db.exec('PRAGMA cache_size = -16000;');
+db.exec('PRAGMA busy_timeout = 10000;');
+db.exec('PRAGMA cache_size = -64000;');
+db.exec('PRAGMA mmap_size = 268435456;');
+db.exec('PRAGMA wal_autocheckpoint = 1000;');
 db.exec('PRAGMA temp_store = MEMORY;');
 db.exec('PRAGMA foreign_keys = ON;');
+
+let txDepth = 0;
+
+export function runInTransaction<T>(fn: () => T): T {
+  if (txDepth > 0) {
+    return fn();
+  }
+  txDepth++;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const result = fn();
+    db.exec('COMMIT');
+    return result;
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore rollback error if transaction already closed
+    }
+    throw err;
+  } finally {
+    txDepth--;
+  }
+}
 
 export function initializeDatabase(): void {
   db.exec(`
@@ -174,6 +201,30 @@ export function initializeDatabase(): void {
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     );
+
+    -- Composite B-tree indexes eliminate full table scans across 20,000+ concurrent user workspaces
+    CREATE INDEX IF NOT EXISTS idx_analysis_history_user_created
+      ON analysis_history (user_id, created_at DESC, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_analysis_history_user_module_created
+      ON analysis_history (user_id, module_type, created_at DESC, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_analysis_history_user_class_created
+      ON analysis_history (user_id, classification, created_at DESC, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_email_analyses_user_id
+      ON email_analyses (user_id, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_url_analyses_user_id
+      ON url_analyses (user_id, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_website_assessments_user_id
+      ON website_assessments (user_id, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_message_analyses_user_id
+      ON message_analyses (user_id, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_security_reports_user_id
+      ON security_reports (user_id, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_simulation_attempts_user_id
+      ON simulation_attempts (user_id, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_awareness_progress_user_id
+      ON awareness_progress (user_id, lesson_id);
+    CREATE INDEX IF NOT EXISTS idx_threat_indicators_occ_weight
+      ON threat_indicators (occurrences DESC, weight DESC);
   `);
 
   // Safe migration for existing SQLite databases created prior to department tracking
@@ -187,20 +238,23 @@ export function initializeDatabase(): void {
     .all() as Array<{ id: number; target_summary: string }>;
   if (legacyRows.length > 0) {
     const updateDept = db.prepare('UPDATE analysis_history SET department = ? WHERE id = ?');
-    for (const row of legacyRows) {
-      const inferred = inferTargetDepartment(row.target_summary);
-      if (inferred !== 'General Campus') {
-        updateDept.run(inferred, row.id);
+    runInTransaction(() => {
+      for (const row of legacyRows) {
+        const inferred = inferTargetDepartment(row.target_summary);
+        if (inferred !== 'General Campus') {
+          updateDept.run(inferred, row.id);
+        }
       }
-    }
+    });
   }
 
   seedInitialThreatIndicators();
+  initCachedStatements();
 }
 
 function seedInitialThreatIndicators(): void {
-  const countRow = db.prepare('SELECT COUNT(*) AS count FROM threat_indicators').get() as { count: number };
-  if (countRow && countRow.count > 0) return;
+  const countRow = db.prepare('SELECT 1 AS exists_flag FROM threat_indicators LIMIT 1').get();
+  if (countRow) return;
 
   const indicators: Array<[string, string, string, number, string, number]> = [
     ['urgent_account_suspension', 'linguistic', 'critical', 0.92, 'Urgency Framing', 18],
@@ -222,8 +276,102 @@ function seedInitialThreatIndicators(): void {
     VALUES (?, ?, ?, ?, ?, ?)
   `);
 
-  for (const row of indicators) {
-    insert.run(...row);
+  runInTransaction(() => {
+    for (const row of indicators) {
+      insert.run(...row);
+    }
+  });
+}
+
+let upsertIndicatorStmt: ReturnType<DatabaseSync['prepare']> | null = null;
+
+function initCachedStatements(): void {
+  upsertIndicatorStmt = db.prepare(`
+    INSERT INTO threat_indicators (indicator, indicator_type, severity, weight, category, occurrences, last_seen)
+    VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
+    ON CONFLICT(indicator) DO UPDATE SET
+      occurrences = threat_indicators.occurrences + excluded.occurrences,
+      last_seen = datetime('now')
+  `);
+}
+
+// Batched in-memory indicator hit aggregator eliminates per-scan global write contention on threat_indicators
+interface PendingIndicatorHit {
+  indicatorType: string;
+  severity: 'low' | 'medium' | 'high' | 'critical';
+  weight: number;
+  category: string;
+  count: number;
+}
+
+const MAX_PENDING_INDICATORS = 500;
+const pendingIndicatorHits = new Map<string, PendingIndicatorHit>();
+let flushTimer: NodeJS.Timeout | null = null;
+
+function scheduleIndicatorFlush(): void {
+  if (flushTimer) return;
+  flushTimer = setTimeout(() => {
+    flushTimer = null;
+    flushThreatIndicatorHits();
+  }, 2000);
+  if (typeof flushTimer.unref === 'function') {
+    flushTimer.unref();
+  }
+}
+
+export function bufferThreatIndicatorHit(
+  indicator: string,
+  indicatorType: string,
+  severity: 'low' | 'medium' | 'high' | 'critical',
+  weight: number,
+  category: string
+): void {
+  if (!indicator) return;
+  const safeKey = indicator.slice(0, 96);
+  const existing = pendingIndicatorHits.get(safeKey);
+  if (existing) {
+    existing.count++;
+    return;
+  }
+  if (pendingIndicatorHits.size >= MAX_PENDING_INDICATORS) {
+    return;
+  }
+  pendingIndicatorHits.set(safeKey, {
+    indicatorType,
+    severity,
+    weight,
+    category,
+    count: 1,
+  });
+  scheduleIndicatorFlush();
+}
+
+export function flushThreatIndicatorHits(): void {
+  if (pendingIndicatorHits.size === 0) return;
+  if (!upsertIndicatorStmt) {
+    initCachedStatements();
+  }
+  const stmt = upsertIndicatorStmt!;
+  const batch = Array.from(pendingIndicatorHits.entries());
+  pendingIndicatorHits.clear();
+
+  try {
+    runInTransaction(() => {
+      for (const [indicator, meta] of batch) {
+        stmt.run(indicator, meta.indicatorType, meta.severity, meta.weight, meta.category, meta.count);
+      }
+    });
+  } catch {
+    // Re-queue counts safely on transient SQLite lock contention
+    for (const [indicator, meta] of batch) {
+      const prev = pendingIndicatorHits.get(indicator);
+      if (prev) {
+        prev.count += meta.count;
+      } else if (pendingIndicatorHits.size < MAX_PENDING_INDICATORS) {
+        pendingIndicatorHits.set(indicator, meta);
+      }
+    }
+    scheduleIndicatorFlush();
   }
 }
 
@@ -234,17 +382,5 @@ export function recordThreatIndicatorHit(
   weight: number,
   category: string
 ): void {
-  const existing = db.prepare('SELECT id FROM threat_indicators WHERE indicator = ?').get(indicator);
-  if (existing) {
-    db.prepare(`
-      UPDATE threat_indicators
-      SET occurrences = occurrences + 1, last_seen = datetime('now')
-      WHERE indicator = ?
-    `).run(indicator);
-  } else {
-    db.prepare(`
-      INSERT INTO threat_indicators (indicator, indicator_type, severity, weight, category, occurrences)
-      VALUES (?, ?, ?, ?, ?, 1)
-    `).run(indicator, indicatorType, severity, weight, category);
-  }
+  bufferThreatIndicatorHit(indicator, indicatorType, severity, weight, category);
 }

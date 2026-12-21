@@ -349,7 +349,7 @@ export function ThreatIntelligenceView({ token }: ThreatIntelligenceViewProps) {
                 <span className="text-xs text-slate-500 dark:text-slate-400">Click any node to run BFS cluster traversal</span>
               </div>
 
-              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-900 p-3">
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 p-3">
                 <svg viewBox="0 0 640 300" className="w-full h-64" role="img" aria-label="Threat indicator relationship graph">
                   {(() => {
                     const nodes = dsa.threatGraph.nodes;
@@ -396,14 +396,14 @@ export function ThreatIntelligenceView({ token }: ThreatIntelligenceViewProps) {
                                 cy={pos.y}
                                 r={inCluster ? 11 : 8}
                                 fill={inCluster ? '#06B6D4' : '#3B82F6'}
-                                stroke="#0F172A"
+                                className="stroke-white dark:stroke-slate-900"
                                 strokeWidth={2}
                               />
                               <text
                                 x={pos.x}
                                 y={pos.y + 20}
                                 textAnchor="middle"
-                                fill="#E2E8F0"
+                                className="fill-slate-700 dark:fill-slate-200"
                                 fontSize="9"
                               >
                                 {node.label.slice(0, 18)}

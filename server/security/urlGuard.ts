@@ -37,60 +37,50 @@ export function isPrivateOrReservedIp(ip: string): boolean {
   return true;
 }
 
-export async function inspectTlsMetadataSafely(hostname: string, httpsEnabled: boolean): Promise<TlsCertificateSummary> {
-  if (!httpsEnabled) {
-    return {
-      checked: false,
-      httpsEnabled: false,
-      valid: false,
-      issuer: null,
-      subject: null,
-      validFrom: null,
-      validTo: null,
-      daysRemaining: null,
-      note: 'URL uses unencrypted HTTP rather than HTTPS; no TLS certificate is negotiated.',
-    };
-  }
+// Bounded TLS metadata cache + in-flight deduplication + concurrency cap prevent socket exhaustion under load
+const TLS_CACHE_TTL_MS = 10 * 60_000;
+const TLS_CACHE_MAX_SIZE = 2_000;
+const MAX_CONCURRENT_TLS_PROBES = 24;
 
-  // Block internal hostnames before DNS lookup (SSRF guard)
-  if (
-    hostname === 'localhost' ||
-    hostname.endsWith('.local') ||
-    hostname.endsWith('.internal') ||
-    hostname.endsWith('.localhost')
-  ) {
-    return {
-      checked: false,
-      httpsEnabled: true,
-      valid: null,
-      issuer: null,
-      subject: null,
-      validFrom: null,
-      validTo: null,
-      daysRemaining: null,
-      note: 'Internal or loopback hostnames are excluded from live network checks for security.',
-    };
-  }
+const tlsCache = new Map<string, { summary: TlsCertificateSummary; expiresAt: number }>();
+const tlsInFlight = new Map<string, Promise<TlsCertificateSummary>>();
+let activeTlsProbes = 0;
 
-  if (net.isIP(hostname) && isPrivateOrReservedIp(hostname)) {
-    return {
-      checked: false,
-      httpsEnabled: true,
-      valid: null,
-      issuer: null,
-      subject: null,
-      validFrom: null,
-      validTo: null,
-      daysRemaining: null,
-      note: 'Private or reserved IP ranges are blocked from outbound inspection.',
-    };
+function getCachedTls(key: string): TlsCertificateSummary | null {
+  const entry = tlsCache.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    tlsCache.delete(key);
+    return null;
   }
+  // Refresh LRU position
+  tlsCache.delete(key);
+  tlsCache.set(key, entry);
+  return entry.summary;
+}
 
+function setCachedTls(key: string, summary: TlsCertificateSummary): void {
+  if (tlsCache.has(key)) {
+    tlsCache.delete(key);
+  } else if (tlsCache.size >= TLS_CACHE_MAX_SIZE) {
+    const oldest = tlsCache.keys().next().value;
+    if (oldest) tlsCache.delete(oldest);
+  }
+  tlsCache.set(key, { summary, expiresAt: Date.now() + TLS_CACHE_TTL_MS });
+}
+
+async function performTlsProbe(hostname: string): Promise<TlsCertificateSummary> {
   try {
+    let lookupTimer: NodeJS.Timeout | undefined;
     const resolved = await Promise.race([
       dns.lookup(hostname, { all: true }),
-      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('DNS timeout')), 1500)),
-    ]);
+      new Promise<never>((_, reject) => {
+        lookupTimer = setTimeout(() => reject(new Error('DNS timeout')), 1500);
+        if (typeof lookupTimer.unref === 'function') lookupTimer.unref();
+      }),
+    ]).finally(() => {
+      if (lookupTimer) clearTimeout(lookupTimer);
+    });
 
     for (const addr of resolved) {
       if (isPrivateOrReservedIp(addr.address)) {
@@ -124,6 +114,13 @@ export async function inspectTlsMetadataSafely(hostname: string, httpsEnabled: b
     }
 
     return await new Promise<TlsCertificateSummary>((resolve) => {
+      let settled = false;
+      const done = (result: TlsCertificateSummary) => {
+        if (settled) return;
+        settled = true;
+        resolve(result);
+      };
+
       const socket = tls.connect(
         {
           host: firstIp,
@@ -135,10 +132,10 @@ export async function inspectTlsMetadataSafely(hostname: string, httpsEnabled: b
         () => {
           const cert = socket.getPeerCertificate();
           const authorized = socket.authorized;
-          socket.end();
+          socket.destroy();
 
           if (!cert || !cert.subject) {
-            resolve({
+            done({
               checked: true,
               httpsEnabled: true,
               valid: false,
@@ -167,7 +164,7 @@ export async function inspectTlsMetadataSafely(hostname: string, httpsEnabled: b
           const subjectName =
             typeof cert.subject?.CN === 'string' ? cert.subject.CN : hostname;
 
-          resolve({
+          done({
             checked: true,
             httpsEnabled: true,
             valid: authorized && (daysRemaining === null || daysRemaining > 0),
@@ -183,9 +180,9 @@ export async function inspectTlsMetadataSafely(hostname: string, httpsEnabled: b
         }
       );
 
-      socket.on('timeout', () => {
+      socket.setTimeout(2200, () => {
         socket.destroy();
-        resolve({
+        done({
           checked: true,
           httpsEnabled: true,
           valid: null,
@@ -200,7 +197,7 @@ export async function inspectTlsMetadataSafely(hostname: string, httpsEnabled: b
 
       socket.on('error', () => {
         socket.destroy();
-        resolve({
+        done({
           checked: true,
           httpsEnabled: true,
           valid: null,
@@ -228,27 +225,137 @@ export async function inspectTlsMetadataSafely(hostname: string, httpsEnabled: b
   }
 }
 
-const rateBuckets = new Map<string, number[]>();
-const MAX_RATE_BUCKETS = 10_000;
+export async function inspectTlsMetadataSafely(hostname: string, httpsEnabled: boolean): Promise<TlsCertificateSummary> {
+  if (!httpsEnabled) {
+    return {
+      checked: false,
+      httpsEnabled: false,
+      valid: false,
+      issuer: null,
+      subject: null,
+      validFrom: null,
+      validTo: null,
+      daysRemaining: null,
+      note: 'URL uses unencrypted HTTP rather than HTTPS; no TLS certificate is negotiated.',
+    };
+  }
+
+  const normalizedHost = hostname.trim().toLowerCase();
+
+  // Block internal hostnames before DNS lookup (SSRF guard)
+  if (
+    normalizedHost === 'localhost' ||
+    normalizedHost.endsWith('.local') ||
+    normalizedHost.endsWith('.internal') ||
+    normalizedHost.endsWith('.localhost')
+  ) {
+    return {
+      checked: false,
+      httpsEnabled: true,
+      valid: null,
+      issuer: null,
+      subject: null,
+      validFrom: null,
+      validTo: null,
+      daysRemaining: null,
+      note: 'Internal or loopback hostnames are excluded from live network checks for security.',
+    };
+  }
+
+  if (net.isIP(normalizedHost) && isPrivateOrReservedIp(normalizedHost)) {
+    return {
+      checked: false,
+      httpsEnabled: true,
+      valid: null,
+      issuer: null,
+      subject: null,
+      validFrom: null,
+      validTo: null,
+      daysRemaining: null,
+      note: 'Private or reserved IP ranges are blocked from outbound inspection.',
+    };
+  }
+
+  const cached = getCachedTls(normalizedHost);
+  if (cached) return cached;
+
+  const existingPromise = tlsInFlight.get(normalizedHost);
+  if (existingPromise) return existingPromise;
+
+  if (activeTlsProbes >= MAX_CONCURRENT_TLS_PROBES) {
+    return {
+      checked: false,
+      httpsEnabled: true,
+      valid: null,
+      issuer: null,
+      subject: null,
+      validFrom: null,
+      validTo: null,
+      daysRemaining: null,
+      note: 'Live TLS check skipped under peak concurrency; assessment relies on structural & domain heuristics.',
+    };
+  }
+
+  activeTlsProbes++;
+  const promise = performTlsProbe(normalizedHost)
+    .then((summary) => {
+      setCachedTls(normalizedHost, summary);
+      return summary;
+    })
+    .finally(() => {
+      activeTlsProbes--;
+      tlsInFlight.delete(normalizedHost);
+    });
+
+  tlsInFlight.set(normalizedHost, promise);
+  return promise;
+}
+
+// O(1) fixed-window rate limiter with zero per-request array allocation
+interface RateWindowBucket {
+  count: number;
+  resetAt: number;
+}
+
+const rateBuckets = new Map<string, RateWindowBucket>();
+const MAX_RATE_BUCKETS = 25_000;
+
+const sweepInterval = setInterval(() => {
+  const now = Date.now();
+  for (const [key, bucket] of rateBuckets) {
+    if (bucket.resetAt <= now) {
+      rateBuckets.delete(key);
+    }
+  }
+}, 60_000);
+if (typeof sweepInterval.unref === 'function') {
+  sweepInterval.unref();
+}
 
 export function createRateLimiter(maxRequests: number, windowMs: number) {
   return (req: Request, res: Response, next: NextFunction): void => {
     const key = `${req.ip || 'unknown'}:${req.path}`;
     const now = Date.now();
-    const existing = rateBuckets.get(key);
-    const history = existing ? existing.filter((ts) => now - ts < windowMs) : [];
-    if (history.length >= maxRequests) {
+    const bucket = rateBuckets.get(key);
+
+    if (!bucket || bucket.resetAt <= now) {
+      if (!bucket && rateBuckets.size >= MAX_RATE_BUCKETS) {
+        const oldestKey = rateBuckets.keys().next().value;
+        if (oldestKey) rateBuckets.delete(oldestKey);
+      }
+      rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
+      next();
+      return;
+    }
+
+    if (bucket.count >= maxRequests) {
       res.status(429).json({
         error: 'Server traffic peak reached; switching request cleanly.',
       });
       return;
     }
-    history.push(now);
-    if (rateBuckets.size >= MAX_RATE_BUCKETS && !rateBuckets.has(key)) {
-      const firstKey = rateBuckets.keys().next().value;
-      if (firstKey) rateBuckets.delete(firstKey);
-    }
-    rateBuckets.set(key, history);
+
+    bucket.count++;
     next();
   };
 }

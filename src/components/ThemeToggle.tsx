@@ -10,20 +10,49 @@ interface ThemeToggleProps {
 
 export function ThemeToggle({ theme, onToggle, compact = false }: ThemeToggleProps) {
   const isDark = theme === 'dark';
+
+  function handleSelect(target: ThemeMode) {
+    if (target !== theme) {
+      onToggle();
+    }
+  }
+
   return (
-    <button
-      type="button"
-      onClick={onToggle}
-      aria-label={isDark ? 'Switch to light theme' : 'Switch to dark theme'}
-      title={isDark ? 'Switch to light theme' : 'Switch to dark theme'}
-      className="inline-flex items-center gap-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900/90 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:border-blue-500/60 hover:text-slate-900 dark:hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+    <div
+      role="group"
+      aria-label="Theme mode"
+      className="inline-flex items-center rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-900/90 p-0.5 shrink-0"
     >
-      {isDark ? (
-        <Sun className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
-      ) : (
-        <Moon className="h-3.5 w-3.5 text-blue-600" aria-hidden="true" />
-      )}
-      {!compact && <span>{isDark ? 'Light Theme' : 'Dark Theme'}</span>}
-    </button>
+      <button
+        type="button"
+        onClick={() => handleSelect('light')}
+        aria-pressed={!isDark}
+        aria-label="Switch to light theme"
+        title="Light Theme"
+        className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+          !isDark
+            ? 'bg-white text-blue-700 shadow-xs border border-slate-200/80'
+            : 'text-slate-400 hover:text-slate-200 border border-transparent'
+        }`}
+      >
+        <Sun className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+        <span className={compact ? 'hidden sm:inline' : 'inline'}>Light</span>
+      </button>
+      <button
+        type="button"
+        onClick={() => handleSelect('dark')}
+        aria-pressed={isDark}
+        aria-label="Switch to dark theme"
+        title="Dark Theme"
+        className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+          isDark
+            ? 'bg-blue-600 text-white shadow-xs border border-blue-500/40'
+            : 'text-slate-600 hover:text-slate-900 border border-transparent'
+        }`}
+      >
+        <Moon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+        <span className={compact ? 'hidden sm:inline' : 'inline'}>Dark</span>
+      </button>
+    </div>
   );
 }

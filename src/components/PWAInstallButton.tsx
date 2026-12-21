@@ -365,18 +365,18 @@ export function PWAInstallBanner({ variant = 'landing', onLaunchApp }: PWAInstal
         aria-label="Install PHISHNET AI Progressive Web App"
         className="border-b border-cyan-500/25 bg-gradient-to-r from-blue-600/12 via-cyan-500/12 to-indigo-600/12 dark:from-blue-600/20 dark:via-cyan-500/15 dark:to-indigo-600/20"
       >
-        <div className="mx-auto max-w-7xl px-6 py-3 flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-center gap-3 min-w-0">
+        <div className="mx-auto max-w-7xl px-4 sm:px-6 py-3 flex flex-col md:flex-row md:items-center md:justify-between gap-3 md:gap-4">
+          <div className="flex items-center gap-3 min-w-0 flex-1">
             <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-blue-600 to-cyan-500 text-white shadow-sm shrink-0">
               <Smartphone className="h-4 w-4" aria-hidden="true" />
             </div>
             <div className="min-w-0">
-              <div className="text-xs sm:text-sm font-semibold text-slate-900 dark:text-white">
+              <div className="text-xs sm:text-sm font-semibold text-slate-900 dark:text-white leading-snug">
                 {wantsInstallPrompt && canInstallNatively
                   ? 'Ready to Install — Pin PHISHNET AI App to Your Device'
                   : 'Install the PHISHNET AI Mobile & Desktop App — 100% Offline Ready'}
               </div>
-              <p className="text-[11px] sm:text-xs text-slate-600 dark:text-slate-300">
+              <p className="text-[11px] sm:text-xs text-slate-600 dark:text-slate-300 leading-snug">
                 {canInstallNatively
                   ? 'Browser install prompt ready: click Install App now to save PHISHNET AI natively as a standalone app.'
                   : 'Installs directly as a native Windows, macOS, Android, or iOS app for offline scanning & simulations.'}
@@ -384,13 +384,13 @@ export function PWAInstallBanner({ variant = 'landing', onLaunchApp }: PWAInstal
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0 md:justify-end">
             {isInIframe && !canInstallNatively && (
               <a
                 href={standaloneInstallUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white/90 dark:bg-[#0D1424]/90 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:border-blue-500/50 hover:text-slate-900 dark:hover:text-white transition-colors whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white/90 dark:bg-[#0D1424]/90 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:border-blue-500/50 hover:text-slate-900 dark:hover:text-white transition-colors whitespace-nowrap"
               >
                 <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>Open Standalone Tab</span>
@@ -399,7 +399,7 @@ export function PWAInstallBanner({ variant = 'landing', onLaunchApp }: PWAInstal
             <button
               type="button"
               onClick={handleInstantInstallClick}
-              className="inline-flex items-center gap-2 rounded-lg bg-gradient-to-r from-blue-600 to-cyan-600 px-4 py-2 text-xs font-semibold text-white hover:from-blue-500 hover:to-cyan-500 transition-colors shadow-sm cursor-pointer whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-2 rounded-lg bg-gradient-to-r from-blue-600 to-cyan-600 px-3.5 py-2 text-xs font-semibold text-white hover:from-blue-500 hover:to-cyan-500 transition-colors shadow-sm cursor-pointer whitespace-nowrap shrink-0"
             >
               <Download className="h-3.5 w-3.5" aria-hidden="true" />
               <span>{canInstallNatively ? 'Install App (1-Click)' : 'Install App'}</span>

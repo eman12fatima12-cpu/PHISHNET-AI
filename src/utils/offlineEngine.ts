@@ -161,9 +161,42 @@ async function ensureStoreHydrated(): Promise<OfflineRootStore> {
   return hydrationPromise;
 }
 
+let pendingPersistTimer: ReturnType<typeof setTimeout> | null = null;
+let persistDirty = false;
+let flushListenersAttached = false;
+
+function flushStorePersistNow(): void {
+  if (pendingPersistTimer) {
+    clearTimeout(pendingPersistTimer);
+    pendingPersistTimer = null;
+  }
+  if (!persistDirty || !hydratedStore) return;
+  persistDirty = false;
+  void saveRootStoreToIdb(hydratedStore);
+}
+
+function attachPersistFlushListeners(): void {
+  if (flushListenersAttached || typeof window === 'undefined') return;
+  flushListenersAttached = true;
+  window.addEventListener('pagehide', flushStorePersistNow);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      flushStorePersistNow();
+    }
+  });
+}
+
 function saveStore(store: OfflineRootStore): void {
   hydratedStore = store;
-  void saveRootStoreToIdb(store);
+  persistDirty = true;
+  attachPersistFlushListeners();
+  if (pendingPersistTimer) return;
+  pendingPersistTimer = setTimeout(() => {
+    pendingPersistTimer = null;
+    if (!persistDirty || !hydratedStore) return;
+    persistDirty = false;
+    void saveRootStoreToIdb(hydratedStore);
+  }, 250);
 }
 
 async function hashSecret(secret: string, salt: string): Promise<string> {

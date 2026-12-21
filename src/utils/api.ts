@@ -109,10 +109,18 @@ async function mirrorOnlineResponse(
       return;
     }
 
-    if (/^\/api\/history\/\d+\/detail$/.test(pathname) && recordData.record && recordData.detail) {
+    if (/^\/api\/history\/\d+\/detail$/.test(pathname) && recordData.record && (recordData.explanation || recordData.metadata)) {
       const rec = recordData.record as HistoryRecord;
+      const meta =
+        recordData.metadata && typeof recordData.metadata === 'object'
+          ? (recordData.metadata as Record<string, unknown>)
+          : {};
       await mirrorWorkspaceSliceToOfflineStore(continuity.email, {
-        detail: { id: rec.id, data: recordData.detail, historyRecord: rec },
+        detail: {
+          id: rec.id,
+          data: { ...meta, explanation: recordData.explanation ?? null },
+          historyRecord: rec,
+        },
       });
       return;
     }
@@ -216,6 +224,11 @@ export async function apiRequest<T>(
     headers.Authorization = `Bearer ${options.token}`;
   }
 
+  const isHeavyRoute = path.includes('/batch') || path.startsWith('/api/analyze/website');
+  const timeoutMs = isHeavyRoute ? 18_000 : 12_000;
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+
   let response: Response;
   try {
     response = await fetch(path, {
@@ -223,10 +236,13 @@ export async function apiRequest<T>(
       credentials: 'same-origin',
       headers,
       body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+      signal: controller?.signal,
     });
   } catch {
-    // Network disconnected or server unreachable -> fallback seamlessly to offline device engine
+    // Network disconnected, timed out, or server unreachable -> fallback seamlessly to offline device engine
     return runOfflineWithQueue<T>(path, options, true);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 
   const contentType = response.headers.get('content-type') || '';

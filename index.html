@@ -5,7 +5,18 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <title>PHISHNET AI — Intelligent Phishing &amp; Digital Threat Detection</title>
     <meta name="description" content="Intelligent Phishing, Fraud and Digital Threat Detection System powered by Machine Learning and Explainable AI." />
-    <meta name="theme-color" content="#070B14" />
+    <meta name="theme-color" content="#070B14" id="meta-theme-color" />
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem('phishnet-theme');
+          var isDark = saved === 'dark' || (saved !== 'light' && !window.matchMedia('(prefers-color-scheme: light)').matches);
+          document.documentElement.classList.toggle('dark', isDark);
+          var meta = document.getElementById('meta-theme-color');
+          if (meta) meta.setAttribute('content', isDark ? '#070B14' : '#f8fafc');
+        } catch (e) {}
+      })();
+    </script>
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />

@@ -170,7 +170,7 @@ export function DashboardShell({
               <LogOut className="h-4 w-4" aria-hidden="true" />
             </button>
           </div>
-          <div className="text-[11px] text-slate-500 dark:text-slate-500 leading-relaxed">
+          <div className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
             Developed by Eman Fatima, Isha Khalid, Irha Shoukat
           </div>
         </div>
@@ -218,7 +218,7 @@ export function DashboardShell({
                 <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
                 Sign Out
               </button>
-              <div className="text-center text-[11px] text-slate-500 leading-relaxed">
+              <div className="text-center text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
                 Developed by Eman Fatima, Isha Khalid, Irha Shoukat
               </div>
             </div>
@@ -227,35 +227,36 @@ export function DashboardShell({
       )}
 
       {/* Main Content Area */}
-      <div className="flex-1 lg:pl-64 flex flex-col min-w-0">
+      <div className="flex-1 lg:pl-64 flex flex-col min-w-0 overflow-x-clip">
         <header className="sticky top-0 z-30 border-b border-slate-200 dark:border-slate-800/80 bg-white/90 dark:bg-[#070B14]/90 backdrop-blur-md">
-          <div className="px-4 sm:px-6 py-3.5 flex items-center justify-between gap-4">
-            <div className="flex items-center gap-3 min-w-0">
+          <div className="px-3 sm:px-6 py-3 flex items-center justify-between gap-2 sm:gap-4">
+            <div className="flex items-center gap-2 sm:gap-3 min-w-0">
               <button
                 type="button"
                 onClick={() => setMobileNavOpen(true)}
                 aria-label="Open navigation menu"
-                className="lg:hidden rounded-lg border border-slate-300 dark:border-slate-800 p-2 text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+                className="lg:hidden rounded-lg border border-slate-300 dark:border-slate-800 p-2 text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white cursor-pointer shrink-0"
               >
                 <Menu className="h-4 w-4" aria-hidden="true" />
               </button>
               <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 truncate">
-                <span>Workspace</span>
-                <span aria-hidden="true">/</span>
+                <span className="hidden sm:inline">Workspace</span>
+                <span className="hidden sm:inline" aria-hidden="true">/</span>
                 <span className="font-medium text-slate-900 dark:text-white truncate">{activeNav.label}</span>
               </div>
             </div>
 
-            <div className="flex items-center gap-2.5 shrink-0">
+            <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
               <PWAInstallButton variant="compact" />
               <ThemeToggle theme={theme} onToggle={onToggleTheme} compact />
               {activeTab !== 'email' && (
                 <button
                   type="button"
                   onClick={() => handleSelectTab('email')}
-                  className="rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-500 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  className="rounded-lg bg-blue-600 px-3 sm:px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-500 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  New Email Scan
+                  <span className="hidden sm:inline">New Email Scan</span>
+                  <span className="sm:hidden">Scan</span>
                 </button>
               )}
             </div>

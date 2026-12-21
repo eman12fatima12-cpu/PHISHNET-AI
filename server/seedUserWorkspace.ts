@@ -1,12 +1,72 @@
-import { db } from './db.ts';
+import { db, runInTransaction } from './db.ts';
 import { mlEngine } from './ml/engine.ts';
 
-export function seedInitialWorkspaceForUser(userId: number): void {
-  const existing = db
-    .prepare('SELECT COUNT(*) AS count FROM analysis_history WHERE user_id = ?')
-    .get(userId) as { count: number };
+interface SeedEmailRow {
+  subject: string;
+  sender: string;
+  bodyPreview: string;
+  extractedLinksJson: string;
+  urgencySignalsJson: string;
+  impersonationSignalsJson: string;
+  classification: string;
+  confidence: number;
+  riskScore: number;
+  explanationJson: string;
+  topFeaturesJson: string;
+  summary: string;
+  department: string;
+  dateModifier: string;
+}
 
-  if (existing && existing.count > 0) return;
+interface SeedUrlRow {
+  url: string;
+  protocol: string;
+  domain: string;
+  subdomain: string;
+  path: string;
+  hasIp: number;
+  urlLength: number;
+  subdomainCount: number;
+  suspiciousCharsCount: number;
+  entropy: number;
+  keywordsJson: string;
+  classification: string;
+  confidence: number;
+  riskScore: number;
+  explanationJson: string;
+  topFeaturesJson: string;
+  department: string;
+  dateModifier: string;
+}
+
+interface SeedMessageRow {
+  channel: string;
+  messagePreview: string;
+  impersonationFlagsJson: string;
+  paymentFlagsJson: string;
+  urgencyFlagsJson: string;
+  offerFlagsJson: string;
+  classification: string;
+  confidence: number;
+  riskScore: number;
+  explanationJson: string;
+  topFeaturesJson: string;
+  summary: string;
+  department: string;
+  dateModifier: string;
+}
+
+interface PreparedSeedTemplates {
+  emails: SeedEmailRow[];
+  urls: SeedUrlRow[];
+  messages: SeedMessageRow[];
+}
+
+// Precompute seed ML inferences once per process instead of running 17 ML pipelines on every user signup
+let cachedTemplates: PreparedSeedTemplates | null = null;
+
+function getSeedTemplates(): PreparedSeedTemplates {
+  if (cachedTemplates) return cachedTemplates;
 
   const sampleEmails = [
     {
@@ -67,48 +127,25 @@ export function seedInitialWorkspaceForUser(userId: number): void {
     },
   ];
 
-  for (const item of sampleEmails) {
+  const emails: SeedEmailRow[] = sampleEmails.map((item) => {
     const result = mlEngine.analyzeEmail(item.subject, item.sender, item.body);
-    const info = db
-      .prepare(`
-        INSERT INTO email_analyses (
-          user_id, subject, sender, body_preview, extracted_links_json,
-          urgency_signals_json, impersonation_signals_json, classification,
-          confidence, risk_score, explanation_json, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now', ?))
-      `)
-      .run(
-        userId,
-        item.subject,
-        item.sender,
-        item.body.slice(0, 240),
-        JSON.stringify(result.extractedLinks),
-        JSON.stringify(result.urgencySignals),
-        JSON.stringify(result.impersonationSignals),
-        result.explanation.classification,
-        result.explanation.confidence,
-        result.explanation.riskScore,
-        JSON.stringify(result.explanation),
-        `-${item.daysAgo} days`
-      );
-
-    db.prepare(`
-      INSERT INTO analysis_history (
-        user_id, module_type, reference_id, target_summary, department, classification,
-        risk_score, confidence, top_features_json, created_at
-      ) VALUES (?, 'email', ?, ?, ?, ?, ?, ?, ?, datetime('now', ?))
-    `).run(
-      userId,
-      Number(info.lastInsertRowid),
-      `${item.subject} (${item.sender})`,
-      item.department,
-      result.explanation.classification,
-      result.explanation.riskScore,
-      result.explanation.confidence,
-      JSON.stringify(result.explanation.topFeatures),
-      `-${item.daysAgo} days`
-    );
-  }
+    return {
+      subject: item.subject,
+      sender: item.sender,
+      bodyPreview: item.body.slice(0, 240),
+      extractedLinksJson: JSON.stringify(result.extractedLinks),
+      urgencySignalsJson: JSON.stringify(result.urgencySignals),
+      impersonationSignalsJson: JSON.stringify(result.impersonationSignals),
+      classification: result.explanation.classification,
+      confidence: result.explanation.confidence,
+      riskScore: result.explanation.riskScore,
+      explanationJson: JSON.stringify(result.explanation),
+      topFeaturesJson: JSON.stringify(result.explanation.topFeatures),
+      summary: `${item.subject} (${item.sender})`,
+      department: item.department,
+      dateModifier: `-${item.daysAgo} days`,
+    };
+  });
 
   const sampleUrls = [
     { url: 'https://login.microsoftonline.auth-verify-portal.tk/oauth2/token', department: 'IT & Helpdesk', daysAgo: 16 },
@@ -118,53 +155,29 @@ export function seedInitialWorkspaceForUser(userId: number): void {
     { url: 'https://sso-vpn-gateway-support.top/auth', department: 'IT & Helpdesk', daysAgo: 1 },
   ];
 
-  for (const item of sampleUrls) {
+  const urls: SeedUrlRow[] = sampleUrls.map((item) => {
     const result = mlEngine.analyzeUrl(item.url);
-    const info = db
-      .prepare(`
-        INSERT INTO url_analyses (
-          user_id, url, protocol, domain, subdomain, path, has_ip, url_length,
-          subdomain_count, suspicious_chars_count, entropy, keywords_json,
-          classification, confidence, risk_score, explanation_json, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now', ?))
-      `)
-      .run(
-        userId,
-        item.url,
-        result.meta.protocol,
-        result.meta.domain,
-        result.meta.subdomain,
-        result.meta.path,
-        result.meta.hasIpAddress ? 1 : 0,
-        result.meta.urlLength,
-        result.meta.subdomainCount,
-        result.meta.suspiciousCharsCount,
-        result.meta.entropy,
-        JSON.stringify(result.meta.keywordsDetected),
-        result.explanation.classification,
-        result.explanation.confidence,
-        result.explanation.riskScore,
-        JSON.stringify(result.explanation),
-        `-${item.daysAgo} days`
-      );
-
-    db.prepare(`
-      INSERT INTO analysis_history (
-        user_id, module_type, reference_id, target_summary, department, classification,
-        risk_score, confidence, top_features_json, created_at
-      ) VALUES (?, 'url', ?, ?, ?, ?, ?, ?, ?, datetime('now', ?))
-    `).run(
-      userId,
-      Number(info.lastInsertRowid),
-      item.url,
-      item.department,
-      result.explanation.classification,
-      result.explanation.riskScore,
-      result.explanation.confidence,
-      JSON.stringify(result.explanation.topFeatures),
-      `-${item.daysAgo} days`
-    );
-  }
+    return {
+      url: item.url,
+      protocol: result.meta.protocol,
+      domain: result.meta.domain,
+      subdomain: result.meta.subdomain,
+      path: result.meta.path,
+      hasIp: result.meta.hasIpAddress ? 1 : 0,
+      urlLength: result.meta.urlLength,
+      subdomainCount: result.meta.subdomainCount,
+      suspiciousCharsCount: result.meta.suspiciousCharsCount,
+      entropy: result.meta.entropy,
+      keywordsJson: JSON.stringify(result.meta.keywordsDetected),
+      classification: result.explanation.classification,
+      confidence: result.explanation.confidence,
+      riskScore: result.explanation.riskScore,
+      explanationJson: JSON.stringify(result.explanation),
+      topFeaturesJson: JSON.stringify(result.explanation.topFeatures),
+      department: item.department,
+      dateModifier: `-${item.daysAgo} days`,
+    };
+  });
 
   const sampleMessages = [
     {
@@ -193,46 +206,165 @@ export function seedInitialWorkspaceForUser(userId: number): void {
     },
   ];
 
-  for (const item of sampleMessages) {
+  const messages: SeedMessageRow[] = sampleMessages.map((item) => {
     const result = mlEngine.analyzeMessage(item.channel, item.message);
-    const info = db
-      .prepare(`
-        INSERT INTO message_analyses (
-          user_id, channel, message_preview, impersonation_flags_json,
-          payment_flags_json, urgency_flags_json, offer_flags_json,
-          classification, confidence, risk_score, explanation_json, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now', ?))
-      `)
-      .run(
+    return {
+      channel: item.channel,
+      messagePreview: item.message.slice(0, 240),
+      impersonationFlagsJson: JSON.stringify(result.impersonationFlags),
+      paymentFlagsJson: JSON.stringify(result.paymentFlags),
+      urgencyFlagsJson: JSON.stringify(result.urgencyFlags),
+      offerFlagsJson: JSON.stringify(result.offerFlags),
+      classification: result.explanation.classification,
+      confidence: result.explanation.confidence,
+      riskScore: result.explanation.riskScore,
+      explanationJson: JSON.stringify(result.explanation),
+      topFeaturesJson: JSON.stringify(result.explanation.topFeatures),
+      summary: `[${item.channel}] ${item.message.slice(0, 72)}...`,
+      department: item.department,
+      dateModifier: `-${item.daysAgo} days`,
+    };
+  });
+
+  cachedTemplates = { emails, urls, messages };
+  return cachedTemplates;
+}
+
+let hasHistoryStmt: ReturnType<typeof db.prepare> | null = null;
+let insertEmailStmt: ReturnType<typeof db.prepare> | null = null;
+let insertUrlStmt: ReturnType<typeof db.prepare> | null = null;
+let insertMessageStmt: ReturnType<typeof db.prepare> | null = null;
+let insertHistoryStmt: ReturnType<typeof db.prepare> | null = null;
+
+function ensureStatements() {
+  if (hasHistoryStmt) return;
+  hasHistoryStmt = db.prepare('SELECT 1 FROM analysis_history WHERE user_id = ? LIMIT 1');
+  insertEmailStmt = db.prepare(`
+    INSERT INTO email_analyses (
+      user_id, subject, sender, body_preview, extracted_links_json,
+      urgency_signals_json, impersonation_signals_json, classification,
+      confidence, risk_score, explanation_json, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now', ?))
+  `);
+  insertUrlStmt = db.prepare(`
+    INSERT INTO url_analyses (
+      user_id, url, protocol, domain, subdomain, path, has_ip, url_length,
+      subdomain_count, suspicious_chars_count, entropy, keywords_json,
+      classification, confidence, risk_score, explanation_json, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now', ?))
+  `);
+  insertMessageStmt = db.prepare(`
+    INSERT INTO message_analyses (
+      user_id, channel, message_preview, impersonation_flags_json,
+      payment_flags_json, urgency_flags_json, offer_flags_json,
+      classification, confidence, risk_score, explanation_json, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now', ?))
+  `);
+  insertHistoryStmt = db.prepare(`
+    INSERT INTO analysis_history (
+      user_id, module_type, reference_id, target_summary, department, classification,
+      risk_score, confidence, top_features_json, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now', ?))
+  `);
+}
+
+export function seedInitialWorkspaceForUser(userId: number): void {
+  ensureStatements();
+  if (hasHistoryStmt!.get(userId)) return;
+
+  const templates = getSeedTemplates();
+
+  runInTransaction(() => {
+    for (const item of templates.emails) {
+      const info = insertEmailStmt!.run(
+        userId,
+        item.subject,
+        item.sender,
+        item.bodyPreview,
+        item.extractedLinksJson,
+        item.urgencySignalsJson,
+        item.impersonationSignalsJson,
+        item.classification,
+        item.confidence,
+        item.riskScore,
+        item.explanationJson,
+        item.dateModifier
+      );
+      insertHistoryStmt!.run(
+        userId,
+        'email',
+        Number(info.lastInsertRowid),
+        item.summary,
+        item.department,
+        item.classification,
+        item.riskScore,
+        item.confidence,
+        item.topFeaturesJson,
+        item.dateModifier
+      );
+    }
+
+    for (const item of templates.urls) {
+      const info = insertUrlStmt!.run(
+        userId,
+        item.url,
+        item.protocol,
+        item.domain,
+        item.subdomain,
+        item.path,
+        item.hasIp,
+        item.urlLength,
+        item.subdomainCount,
+        item.suspiciousCharsCount,
+        item.entropy,
+        item.keywordsJson,
+        item.classification,
+        item.confidence,
+        item.riskScore,
+        item.explanationJson,
+        item.dateModifier
+      );
+      insertHistoryStmt!.run(
+        userId,
+        'url',
+        Number(info.lastInsertRowid),
+        item.url,
+        item.department,
+        item.classification,
+        item.riskScore,
+        item.confidence,
+        item.topFeaturesJson,
+        item.dateModifier
+      );
+    }
+
+    for (const item of templates.messages) {
+      const info = insertMessageStmt!.run(
         userId,
         item.channel,
-        item.message.slice(0, 240),
-        JSON.stringify(result.impersonationFlags),
-        JSON.stringify(result.paymentFlags),
-        JSON.stringify(result.urgencyFlags),
-        JSON.stringify(result.offerFlags),
-        result.explanation.classification,
-        result.explanation.confidence,
-        result.explanation.riskScore,
-        JSON.stringify(result.explanation),
-        `-${item.daysAgo} days`
+        item.messagePreview,
+        item.impersonationFlagsJson,
+        item.paymentFlagsJson,
+        item.urgencyFlagsJson,
+        item.offerFlagsJson,
+        item.classification,
+        item.confidence,
+        item.riskScore,
+        item.explanationJson,
+        item.dateModifier
       );
-
-    db.prepare(`
-      INSERT INTO analysis_history (
-        user_id, module_type, reference_id, target_summary, department, classification,
-        risk_score, confidence, top_features_json, created_at
-      ) VALUES (?, 'message', ?, ?, ?, ?, ?, ?, ?, datetime('now', ?))
-    `).run(
-      userId,
-      Number(info.lastInsertRowid),
-      `[${item.channel}] ${item.message.slice(0, 72)}...`,
-      item.department,
-      result.explanation.classification,
-      result.explanation.riskScore,
-      result.explanation.confidence,
-      JSON.stringify(result.explanation.topFeatures),
-      `-${item.daysAgo} days`
-    );
-  }
+      insertHistoryStmt!.run(
+        userId,
+        'message',
+        Number(info.lastInsertRowid),
+        item.summary,
+        item.department,
+        item.classification,
+        item.riskScore,
+        item.confidence,
+        item.topFeaturesJson,
+        item.dateModifier
+      );
+    }
+  });
 }

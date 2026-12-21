@@ -10,6 +10,29 @@ function getSigningSecret(): string {
   return envSecret && envSecret.length >= 16 ? envSecret : EPHEMERAL_FALLBACK_SECRET;
 }
 
+function scryptAsync(password: string, salt: string, keylen: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    crypto.scrypt(password, salt, keylen, (err, derivedKey) => {
+      if (err) reject(err);
+      else resolve(derivedKey);
+    });
+  });
+}
+
+// Non-blocking password hashing on libuv worker threads prevents auth spikes from freezing the event loop
+export async function hashPasswordAsync(password: string): Promise<{ hash: string; salt: string }> {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = await scryptAsync(password, salt, 64);
+  return { hash: derived.toString('hex'), salt };
+}
+
+export async function verifyPasswordAsync(password: string, storedHash: string, salt: string): Promise<boolean> {
+  const derived = await scryptAsync(password, salt, 64);
+  const storedBuf = Buffer.from(storedHash, 'hex');
+  if (derived.length !== storedBuf.length) return false;
+  return crypto.timingSafeEqual(derived, storedBuf);
+}
+
 export function hashPassword(password: string): { hash: string; salt: string } {
   const salt = crypto.randomBytes(16).toString('hex');
   const derived = crypto.scryptSync(password, salt, 64).toString('hex');
@@ -44,9 +67,10 @@ export function createAuthToken(userId: number, email: string): string {
 }
 
 export function verifyAuthToken(token: string): TokenPayload | null {
-  const parts = token.split('.');
-  if (parts.length !== 2) return null;
-  const [encodedPayload, signature] = parts;
+  const dotIndex = token.indexOf('.');
+  if (dotIndex <= 0 || token.indexOf('.', dotIndex + 1) !== -1) return null;
+  const encodedPayload = token.slice(0, dotIndex);
+  const signature = token.slice(dotIndex + 1);
   if (!encodedPayload || !signature) return null;
 
   const expectedSig = crypto
@@ -72,6 +96,71 @@ export function verifyAuthToken(token: string): TokenPayload | null {
   } catch {
     return null;
   }
+}
+
+// Bounded TTL LRU cache for user profiles avoids hitting SQLite on every authenticated API request
+const USER_CACHE_TTL_MS = 60_000;
+const USER_CACHE_MAX_SIZE = 25_000;
+const userProfileCache = new Map<number, { user: UserProfile; expiresAt: number }>();
+
+let getUserByIdStmt: ReturnType<typeof db.prepare> | null = null;
+
+export function setCachedUserProfile(user: UserProfile): void {
+  if (userProfileCache.has(user.id)) {
+    userProfileCache.delete(user.id);
+  } else if (userProfileCache.size >= USER_CACHE_MAX_SIZE) {
+    const oldestKey = userProfileCache.keys().next().value;
+    if (oldestKey !== undefined) userProfileCache.delete(oldestKey);
+  }
+  userProfileCache.set(user.id, { user, expiresAt: Date.now() + USER_CACHE_TTL_MS });
+}
+
+export function invalidateCachedUserProfile(userId: number): void {
+  userProfileCache.delete(userId);
+}
+
+export function getCachedUserById(userId: number): UserProfile | null {
+  const now = Date.now();
+  const cached = userProfileCache.get(userId);
+  if (cached && cached.expiresAt > now) {
+    // Refresh LRU order
+    userProfileCache.delete(userId);
+    userProfileCache.set(userId, cached);
+    return cached.user;
+  }
+  if (cached) {
+    userProfileCache.delete(userId);
+  }
+
+  if (!getUserByIdStmt) {
+    getUserByIdStmt = db.prepare(
+      'SELECT id, email, full_name, role, organization, created_at FROM users WHERE id = ?'
+    );
+  }
+
+  const row = getUserByIdStmt.get(userId) as
+    | {
+        id: number;
+        email: string;
+        full_name: string;
+        role: string;
+        organization: string;
+        created_at: string;
+      }
+    | undefined;
+
+  if (!row) return null;
+
+  const user: UserProfile = {
+    id: row.id,
+    email: row.email,
+    fullName: row.full_name,
+    role: row.role,
+    organization: row.organization,
+    createdAt: row.created_at,
+  };
+  setCachedUserProfile(user);
+  return user;
 }
 
 export const SESSION_COOKIE_NAME = 'phishnet_session';
@@ -181,31 +270,12 @@ export function requireAuth(req: AuthenticatedRequest, res: Response, next: Next
     return;
   }
 
-  const row = db
-    .prepare('SELECT id, email, full_name, role, organization, created_at FROM users WHERE id = ?')
-    .get(payload.uid) as
-    | {
-        id: number;
-        email: string;
-        full_name: string;
-        role: string;
-        organization: string;
-        created_at: string;
-      }
-    | undefined;
-
-  if (!row) {
+  const user = getCachedUserById(payload.uid);
+  if (!user) {
     res.status(401).json({ error: 'User account not found.' });
     return;
   }
 
-  req.user = {
-    id: row.id,
-    email: row.email,
-    fullName: row.full_name,
-    role: row.role,
-    organization: row.organization,
-    createdAt: row.created_at,
-  };
+  req.user = user;
   next();
 }

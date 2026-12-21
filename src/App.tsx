@@ -43,6 +43,9 @@ function getInitialTheme(): ThemeMode {
   } catch {
     // ignore storage errors
   }
+  if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: light)').matches) {
+    return 'light';
+  }
   return 'dark';
 }
 
@@ -66,7 +69,12 @@ export default function App() {
   const [restoringSession, setRestoringSession] = useState(true);
 
   useEffect(() => {
-    document.documentElement.classList.toggle('dark', theme === 'dark');
+    const isDark = theme === 'dark';
+    document.documentElement.classList.toggle('dark', isDark);
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) {
+      metaTheme.setAttribute('content', isDark ? '#070B14' : '#f8fafc');
+    }
     try {
       localStorage.setItem(THEME_STORAGE_KEY, theme);
     } catch {

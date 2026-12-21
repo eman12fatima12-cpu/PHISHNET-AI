@@ -12,6 +12,7 @@ interface HistoryViewProps {
 export function HistoryView({ token, user }: HistoryViewProps) {
   const [records, setRecords] = useState<HistoryRecord[]>([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
   const [moduleFilter, setModuleFilter] = useState('all');
   const [classFilter, setClassFilter] = useState('all');
   const [queryText, setQueryText] = useState('');
@@ -24,6 +25,7 @@ export function HistoryView({ token, user }: HistoryViewProps) {
 
   async function loadHistory() {
     setLoading(true);
+    setError(null);
     try {
       const params = new URLSearchParams();
       if (moduleFilter !== 'all') params.set('module', moduleFilter);
@@ -31,6 +33,8 @@ export function HistoryView({ token, user }: HistoryViewProps) {
       if (queryText.trim()) params.set('q', queryText.trim());
       const res = await apiRequest<{ records: HistoryRecord[] }>(`/api/history?${params.toString()}`, { token });
       setRecords(res.records);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to load analysis history.');
     } finally {
       setLoading(false);
     }
@@ -42,25 +46,49 @@ export function HistoryView({ token, user }: HistoryViewProps) {
 
   async function inspectRecord(id: number) {
     setDetailLoading(true);
+    setError(null);
     try {
       const res = await apiRequest<{
         record: HistoryRecord;
         explanation: ExplainableReport | null;
       }>(`/api/history/${id}/detail`, { token });
       setSelectedDetail(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to load analysis details.');
     } finally {
       setDetailLoading(false);
     }
   }
 
   async function deleteRecord(id: number) {
-    await apiRequest(`/api/history/${id}`, { method: 'DELETE', token });
-    if (selectedDetail?.record.id === id) setSelectedDetail(null);
-    loadHistory();
+    setError(null);
+    try {
+      await apiRequest(`/api/history/${id}`, { method: 'DELETE', token });
+      if (selectedDetail?.record.id === id) setSelectedDetail(null);
+      loadHistory();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to delete record.');
+    }
   }
 
   return (
     <div className="space-y-6">
+      {error && (
+        <div
+          role="alert"
+          className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-700 dark:text-rose-200 flex items-center justify-between gap-3"
+        >
+          <span>{error}</span>
+          <button
+            type="button"
+            onClick={() => setError(null)}
+            className="text-rose-700 dark:text-rose-200 hover:opacity-80 cursor-pointer shrink-0"
+            aria-label="Dismiss error"
+          >
+            <X className="h-4 w-4" aria-hidden="true" />
+          </button>
+        </div>
+      )}
       <div className="glass-surface rounded-xl p-6 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-3">

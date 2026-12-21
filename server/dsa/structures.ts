@@ -99,8 +99,9 @@ export class AlertPriorityQueue {
   }
 
   topK(k: number): PrioritizedAlert[] {
+    if (k <= 0 || this.heap.length === 0) return [];
     const clone = new AlertPriorityQueue();
-    clone.heap = [...this.heap];
+    clone.heap = this.heap.slice();
     const results: PrioritizedAlert[] = [];
     while (results.length < k && clone.heap.length > 0) {
       const next = clone.pop();
@@ -111,9 +112,11 @@ export class AlertPriorityQueue {
 
   private bubbleUp(idx: number): void {
     while (idx > 0) {
-      const parentIdx = Math.floor((idx - 1) / 2);
+      const parentIdx = (idx - 1) >> 1;
       if (this.heap[parentIdx].riskScore >= this.heap[idx].riskScore) break;
-      [this.heap[parentIdx], this.heap[idx]] = [this.heap[idx], this.heap[parentIdx]];
+      const tmp = this.heap[parentIdx];
+      this.heap[parentIdx] = this.heap[idx];
+      this.heap[idx] = tmp;
       idx = parentIdx;
     }
   }
@@ -121,8 +124,8 @@ export class AlertPriorityQueue {
   private sinkDown(idx: number): void {
     const len = this.heap.length;
     while (true) {
-      const left = 2 * idx + 1;
-      const right = 2 * idx + 2;
+      const left = (idx << 1) + 1;
+      const right = left + 1;
       let largest = idx;
       if (left < len && this.heap[left].riskScore > this.heap[largest].riskScore) {
         largest = left;
@@ -131,39 +134,55 @@ export class AlertPriorityQueue {
         largest = right;
       }
       if (largest === idx) break;
-      [this.heap[idx], this.heap[largest]] = [this.heap[largest], this.heap[idx]];
+      const tmp = this.heap[idx];
+      this.heap[idx] = this.heap[largest];
+      this.heap[largest] = tmp;
       idx = largest;
     }
   }
 }
 
-// 4. STACK (LIFO): O(1) push/pop for recent analyst history trace
+// 4. STACK (LIFO): O(1) amortized push/pop for recent analyst history trace
 export class AnalysisHistoryStack {
   private stack: HistoryRecord[] = [];
+  private head = 0;
 
   push(record: HistoryRecord): void {
     this.stack.push(record);
-    if (this.stack.length > 50) {
-      this.stack.shift();
+    if (this.stack.length - this.head > 50) {
+      this.head++;
+      if (this.head > 25) {
+        this.stack = this.stack.slice(this.head);
+        this.head = 0;
+      }
     }
   }
 
   pop(): HistoryRecord | undefined {
+    if (this.stack.length <= this.head) return undefined;
     return this.stack.pop();
   }
 
   peekTop(limit = 8): HistoryRecord[] {
-    return this.stack.slice(-limit).reverse();
+    const start = Math.max(this.head, this.stack.length - limit);
+    return this.stack.slice(start).reverse();
   }
 }
 
-// 5. GRAPH (Adjacency List + BFS): O(V + E) threat indicator co-occurrence graph
+// 5. GRAPH (Adjacency List + BFS): O(V + E) threat indicator co-occurrence graph (bounded size)
+const MAX_GRAPH_NODES = 200;
+
 export class ThreatIndicatorGraph {
   private adjacency = new Map<string, Map<string, number>>();
   private nodeMeta = new Map<string, { label: string; category: string; weight: number }>();
 
+  nodeCount(): number {
+    return this.adjacency.size;
+  }
+
   addNode(id: string, label: string, category: string, weight: number): void {
     if (!this.adjacency.has(id)) {
+      if (this.adjacency.size >= MAX_GRAPH_NODES) return;
       this.adjacency.set(id, new Map());
     }
     this.nodeMeta.set(id, { label, category, weight });
@@ -171,8 +190,14 @@ export class ThreatIndicatorGraph {
 
   addCoOccurrence(source: string, target: string): void {
     if (source === target) return;
-    if (!this.adjacency.has(source)) this.addNode(source, source, 'Observed', 0.6);
-    if (!this.adjacency.has(target)) this.addNode(target, target, 'Observed', 0.6);
+    if (!this.adjacency.has(source)) {
+      if (this.adjacency.size >= MAX_GRAPH_NODES) return;
+      this.addNode(source, source, 'Observed', 0.6);
+    }
+    if (!this.adjacency.has(target)) {
+      if (this.adjacency.size >= MAX_GRAPH_NODES) return;
+      this.addNode(target, target, 'Observed', 0.6);
+    }
     const sMap = this.adjacency.get(source)!;
     const tMap = this.adjacency.get(target)!;
     sMap.set(target, (sMap.get(target) || 0) + 1);
@@ -183,11 +208,10 @@ export class ThreatIndicatorGraph {
     if (!this.adjacency.has(startNodeId)) return [];
     const visited = new Set<string>([startNodeId]);
     const queue: string[] = [startNodeId];
-    const order: string[] = [];
+    let head = 0;
 
-    while (queue.length > 0) {
-      const current = queue.shift()!;
-      order.push(current);
+    while (head < queue.length) {
+      const current = queue[head++];
       const neighbors = this.adjacency.get(current);
       if (!neighbors) continue;
       for (const neighbor of neighbors.keys()) {
@@ -197,15 +221,15 @@ export class ThreatIndicatorGraph {
         }
       }
     }
-    return order;
+    return queue;
   }
 
   toSerializable(): { nodes: DsaGraphNode[]; edges: DsaGraphEdge[] } {
     const nodes: DsaGraphNode[] = [];
-    const edges: DsaGraphEdge[] = [];
-    const seenEdges = new Set<string>();
+    const topIds = new Set<string>();
 
     for (const [id, neighbors] of this.adjacency.entries()) {
+      if (nodes.length >= 14) break;
       const meta = this.nodeMeta.get(id) || { label: id, category: 'Observed', weight: 0.5 };
       nodes.push({
         id,
@@ -214,7 +238,17 @@ export class ThreatIndicatorGraph {
         weight: meta.weight,
         degree: neighbors.size,
       });
+      topIds.add(id);
+    }
+
+    const edges: DsaGraphEdge[] = [];
+    const seenEdges = new Set<string>();
+
+    for (const id of topIds) {
+      const neighbors = this.adjacency.get(id);
+      if (!neighbors) continue;
       for (const [target, weight] of neighbors.entries()) {
+        if (!topIds.has(target)) continue;
         const edgeKey = id < target ? `${id}::${target}` : `${target}::${id}`;
         if (!seenEdges.has(edgeKey)) {
           seenEdges.add(edgeKey);
@@ -223,10 +257,7 @@ export class ThreatIndicatorGraph {
       }
     }
 
-    return {
-      nodes: nodes.slice(0, 14),
-      edges: edges.filter((e) => nodes.slice(0, 14).some((n) => n.id === e.source) && nodes.slice(0, 14).some((n) => n.id === e.target)),
-    };
+    return { nodes, edges };
   }
 }
 
@@ -257,7 +288,7 @@ export function binarySearchHistoryByMinRisk(
   let firstMatchIdx = sorted.length;
 
   while (low <= high) {
-    const mid = Math.floor((low + high) / 2);
+    const mid = (low + high) >> 1;
     const midScore = sorted[mid].riskScore;
     if (midScore >= minRiskScore) {
       firstMatchIdx = mid;

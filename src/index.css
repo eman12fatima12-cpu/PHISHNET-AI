@@ -8,6 +8,7 @@
 }
 
 :root {
+  color-scheme: light;
   --surface-canvas: #f8fafc;
   --surface-card: rgba(255, 255, 255, 0.88);
   --surface-elevated: rgba(255, 255, 255, 0.96);
@@ -18,6 +19,7 @@
 }
 
 .dark {
+  color-scheme: dark;
   --surface-canvas: #070b14;
   --surface-card: rgba(13, 20, 36, 0.78);
   --surface-elevated: rgba(19, 28, 49, 0.85);
@@ -34,6 +36,11 @@
     scroll-behavior: smooth;
     overscroll-behavior-y: contain;
     -webkit-tap-highlight-color: transparent;
+    transition: background-color 180ms ease, color 180ms ease;
+  }
+
+  body {
+    transition: background-color 180ms ease, color 180ms ease;
   }
 
   h1, h2, h3, h4, .font-display {

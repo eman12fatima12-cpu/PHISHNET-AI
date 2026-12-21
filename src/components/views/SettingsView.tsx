@@ -205,18 +205,18 @@ export function SettingsView({ token, user, theme, onToggleTheme, onUserUpdated 
           </span>
         </div>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
-          <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-900 p-4 space-y-2">
-            <div className="font-semibold text-slate-200">Full-Stack Application (Port 3000)</div>
-            <pre className="font-mono text-cyan-300 overflow-x-auto leading-relaxed">
+          <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 p-4 space-y-2">
+            <div className="font-semibold text-slate-800 dark:text-slate-200">Full-Stack Application (Port 3000)</div>
+            <pre className="font-mono text-blue-700 dark:text-cyan-300 overflow-x-auto leading-relaxed">
 {`npm install
 npm run dev      # Express API + SQLite + Vite SPA
 npm run lint     # TypeScript verification
 npm run build    # Production bundle`}
             </pre>
           </div>
-          <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-900 p-4 space-y-2">
-            <div className="font-semibold text-slate-200">Python FastAPI + Scikit-learn Reference (python_backend/)</div>
-            <pre className="font-mono text-cyan-300 overflow-x-auto leading-relaxed">
+          <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 p-4 space-y-2">
+            <div className="font-semibold text-slate-800 dark:text-slate-200">Python FastAPI + Scikit-learn Reference (python_backend/)</div>
+            <pre className="font-mono text-blue-700 dark:text-cyan-300 overflow-x-auto leading-relaxed">
 {`cd python_backend
 python -m venv .venv
 pip install -r requirements.txt
